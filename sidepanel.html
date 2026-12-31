@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Meet TinyASR</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="title-row">
+      <h1>Meet TinyASR</h1>
+      <span id="badge" class="badge idle">Idle</span>
+    </div>
+    <p id="status" class="status">Initializing TinyASR WASM…</p>
+    <div id="progressWrap" class="progress-wrap" hidden>
+      <progress id="progressBar" value="0" max="1"></progress>
+      <span id="progressText" class="progress-text"></span>
+    </div>
+  </header>
+
+  <section class="controls">
+    <div class="row">
+      <label class="field">
+        <span>Model</span>
+        <select id="modelSelect" disabled></select>
+      </label>
+      <label class="field field-lang">
+        <span>Language</span>
+        <select id="langSelect" disabled></select>
+      </label>
+    </div>
+
+    <div class="row row-actions">
+      <label class="checkbox">
+        <input id="micToggle" type="checkbox" checked />
+        <span>My mic</span>
+      </label>
+      <label class="checkbox">
+        <input id="lowCpuToggle" type="checkbox" checked />
+        <span>Low CPU</span>
+      </label>
+      <button id="toggleBtn" class="btn primary" disabled>Start</button>
+    </div>
+  </section>
+
+  <main id="transcript" class="transcript">
+    <div id="emptyState" class="empty">
+      Open a Google Meet tab and click <strong>Start</strong> to transcribe locally with TinyASR.
+    </div>
+    <div id="entriesList" class="entries-list"></div>
+    <div id="partialRemote" class="entry partial" hidden></div>
+    <div id="partialMic" class="entry partial" hidden></div>
+  </main>
+
+  <footer class="footer">
+    <button id="copyBtn" class="btn secondary" disabled>Copy</button>
+    <button id="exportBtn" class="btn secondary" disabled>Export .md</button>
+    <button id="clearBtn" class="btn secondary" disabled>Clear</button>
+    <button id="clearCacheBtn" class="btn ghost" title="Remove cached Hugging Face models from IndexedDB" disabled>Clear Cache</button>
+  </footer>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
