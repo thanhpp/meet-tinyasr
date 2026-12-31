@@ -830,6 +830,9 @@ async function startTranscription() {
   } catch (err) {
     const abortedReason = startupAbortedReason;
     startupAbortedReason = null;
+    if (!abortedReason) {
+      console.error("[TinyASR] startTranscription failed:", err, err?.cause ?? "");
+    }
     isRecording = false;
     activeSessionId = null;
     capturedWindowId = null;

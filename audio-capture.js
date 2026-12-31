@@ -22,8 +22,11 @@ export function validateCapturableTab(tab) {
 
 export function formatTabCaptureError(err) {
   const message = err?.message || String(err || "");
-  if (/not been invoked|activeTab|cannot be captured/i.test(message)) {
-    return new Error("Click the extension icon on this tab to grant audio capture, then click Start.");
+  if (/not been invoked|activeTab/i.test(message)) {
+    return new Error(
+      "Click the extension icon on this tab to grant audio capture, then click Start.",
+      { cause: err }
+    );
   }
   return err;
 }
@@ -32,7 +35,12 @@ export function getTabStreamId(tabId) {
   return new Promise((resolve, reject) => {
     chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
       if (chrome.runtime.lastError) {
-        reject(formatTabCaptureError(new Error(chrome.runtime.lastError.message)));
+        const rawErr = new Error(chrome.runtime.lastError.message);
+        console.error("[TinyASR] tabCapture.getMediaStreamId failed:", {
+          tabId,
+          message: rawErr.message,
+        });
+        reject(formatTabCaptureError(rawErr));
         return;
       }
       if (!streamId) {
