@@ -1,8 +1,38 @@
+const RESTRICTED_URL_PREFIXES = [
+  "chrome://",
+  "chrome-extension://",
+  "edge://",
+  "about:",
+  "devtools://",
+  "view-source:",
+  "https://chrome.google.com/webstore",
+  "https://chromewebstore.google.com",
+];
+
+export function validateCapturableTab(tab) {
+  if (!tab || !tab.id) {
+    throw new Error("No active tab found.");
+  }
+  const url = (tab.url || "").toLowerCase();
+  if (RESTRICTED_URL_PREFIXES.some((prefix) => url.startsWith(prefix))) {
+    throw new Error("Browser and restricted pages cannot be captured. Switch to a regular web page.");
+  }
+  return tab;
+}
+
+export function formatTabCaptureError(err) {
+  const message = err?.message || String(err || "");
+  if (/not been invoked|activeTab|cannot be captured/i.test(message)) {
+    return new Error("Click the extension icon on this tab to grant audio capture, then click Start.");
+  }
+  return err;
+}
+
 export function getTabStreamId(tabId) {
   return new Promise((resolve, reject) => {
     chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
       if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
+        reject(formatTabCaptureError(new Error(chrome.runtime.lastError.message)));
         return;
       }
       if (!streamId) {

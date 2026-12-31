@@ -67,6 +67,15 @@ h1 {
   line-height: 1.35;
 }
 
+.target-tab {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #6b7280;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .progress-wrap:not([hidden]) {
   margin-top: 8px;
   display: flex;

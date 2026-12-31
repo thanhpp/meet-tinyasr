@@ -11,6 +11,7 @@ import {
   createAudioPipeline,
   getTabStreamId,
   openTabAudioStream,
+  validateCapturableTab,
 } from "./audio-capture.js";
 import { clearTranscript, loadTranscript, saveTranscriptChanges } from "./transcript-store.js";
 import { createSpeakerTimeline } from "./speaker-timeline.js";
@@ -21,6 +22,7 @@ const $ = (id) => document.getElementById(id);
 const ui = {
   badge: $("badge"),
   status: $("status"),
+  targetTab: $("targetTab"),
   progressWrap: $("progressWrap"),
   progressBar: $("progressBar"),
   progressText: $("progressText"),
@@ -56,7 +58,11 @@ let nextSessionId = 1;
 let activeSessionId = null;
 let pendingStop = null;
 let loadedModelFile = null;
+let panelWindowId = null;
 let capturedTabId = null;
+let capturedWindowId = null;
+let capturedIsMeet = false;
+let startupAbortedReason = null;
 let lastCapturedTabId = null;
 let lastCapturedMeetingKey = null;
 let remoteSessionStartMs = null;
@@ -119,6 +125,48 @@ function setBadge(kind, label) {
 
 function setStatus(text) {
   ui.status.textContent = text;
+}
+
+function describeTab(tab) {
+  if (!tab) return "";
+  const title = (tab.title || "").trim();
+  if (title) return title;
+  if (tab.url) {
+    try {
+      const parsed = new URL(tab.url);
+      return parsed.hostname || tab.url;
+    } catch {
+      return tab.url;
+    }
+  }
+  return "Active tab";
+}
+
+function setTargetTabDisplay(tab, recording = isRecording) {
+  const label = describeTab(tab);
+  if (!label) {
+    ui.targetTab.hidden = true;
+    ui.targetTab.textContent = "";
+    ui.targetTab.title = "";
+    return;
+  }
+  const text = `${recording ? "Recording" : "Tab"}: ${label}`;
+  ui.targetTab.textContent = text;
+  ui.targetTab.title = text;
+  ui.targetTab.hidden = false;
+}
+
+async function refreshTargetTab(tab = null) {
+  try {
+    let target = tab;
+    if (!target) {
+      const query = panelWindowId !== null ? { active: true, windowId: panelWindowId } : { active: true, currentWindow: true };
+      [target] = await chrome.tabs.query(query);
+    }
+    setTargetTabDisplay(target);
+  } catch {
+    setTargetTabDisplay(null);
+  }
 }
 
 function setProgress(received, total, force = false) {
@@ -274,7 +322,9 @@ function renderPartial(channel) {
   el.root.hidden = !hasText;
   if (hasText) {
     if (channel === "remote") {
-      const { speakerLabel, speakerIndex } = speakerTimeline.currentSpeaker();
+      const { speakerLabel, speakerIndex } = capturedIsMeet
+        ? speakerTimeline.currentSpeaker()
+        : { speakerLabel: "Tab", speakerIndex: 0 };
       applySpeakerBadge(el.speakerEl, "remote", speakerLabel, speakerIndex);
     }
     el.openNode.nodeValue = p.open;
@@ -492,10 +542,18 @@ function handleWorkerEvents(sessionId, channel, evList, allowPartial) {
   for (const ev of evList) {
     if (ev.type === "commit") {
       if (channel === "remote") {
-        const segments = speakerTimeline.attributeWords(ev.words || [], remoteSessionStartMs);
-        for (const seg of segments) {
-          if (seg.text) {
-            appendEntry(sessionId, "remote", seg.text, seg.speakerLabel, seg.speakerIndex);
+        if (capturedIsMeet) {
+          const segments = speakerTimeline.attributeWords(ev.words || [], remoteSessionStartMs);
+          for (const seg of segments) {
+            if (seg.text) {
+              appendEntry(sessionId, "remote", seg.text, seg.speakerLabel, seg.speakerIndex);
+              committedChanged = true;
+            }
+          }
+        } else {
+          const text = formatWords(ev.words || []);
+          if (text) {
+            appendEntry(sessionId, "remote", text, "Tab", 0);
             committedChanged = true;
           }
         }
@@ -510,8 +568,17 @@ function handleWorkerEvents(sessionId, channel, evList, allowPartial) {
       partialChanged = true;
     } else if (ev.type === "replace") {
       if (channel === "remote") {
-        const segments = speakerTimeline.attributeWords(ev.words || [], remoteSessionStartMs);
-        replaceChannelSegments(sessionId, "remote", segments.filter((seg) => seg.text));
+        if (capturedIsMeet) {
+          const segments = speakerTimeline.attributeWords(ev.words || [], remoteSessionStartMs);
+          replaceChannelSegments(sessionId, "remote", segments.filter((seg) => seg.text));
+        } else {
+          const text = formatWords(ev.words || []);
+          replaceChannelSegments(
+            sessionId,
+            "remote",
+            text ? [{ speakerLabel: "Tab", speakerIndex: 0, text }] : []
+          );
+        }
       } else {
         const text = formatWords(ev.words || []);
         replaceChannelSegments(
@@ -544,6 +611,8 @@ function haltRecordingOnError(statusText) {
   isRecording = false;
   activeSessionId = null;
   pendingStop = null;
+  capturedWindowId = null;
+  capturedIsMeet = false;
   remoteSessionStartMs = null;
   stopMeetHook();
   if (pipeline) {
@@ -555,6 +624,7 @@ function haltRecordingOnError(statusText) {
   resetControlsToIdle();
   setBadge("idle", "Error");
   setStatus(statusText);
+  refreshTargetTab();
 }
 
 function onWorkerMessage(event) {
@@ -563,7 +633,7 @@ function onWorkerMessage(event) {
     workerReady = true;
     isBooting = false;
     setBadge("idle", "Ready");
-    setStatus("Ready. Click Start on a Google Meet tab.");
+    setStatus("Ready. Click Start on any tab with audio.");
     setProgress(null);
     resetControlsToIdle();
   } else if (msg.type === "loaded") {
@@ -585,11 +655,14 @@ function onWorkerMessage(event) {
     const { statusText } = pendingStop;
     pendingStop = null;
     capturedTabId = null;
+    capturedWindowId = null;
+    capturedIsMeet = false;
     remoteSessionStartMs = null;
     flushTranscriptSave();
     resetControlsToIdle();
     setBadge("idle", "Ready");
     setStatus(statusText);
+    refreshTargetTab();
   } else if (msg.type === "error") {
     flushTranscriptSave();
     if (msg.reqId !== undefined && pendingLoadResolvers.has(msg.reqId)) {
@@ -657,6 +730,7 @@ async function startTranscription() {
   const includeMic = ui.micToggle.checked;
 
   isStarting = true;
+  startupAbortedReason = null;
   ui.toggleBtn.disabled = true;
   ui.modelSelect.disabled = true;
   ui.langSelect.disabled = true;
@@ -667,14 +741,29 @@ async function startTranscription() {
   let tabStream = null;
   let playback = null;
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !tab.id) throw new Error("No active tab found.");
+    const query = panelWindowId !== null ? { active: true, windowId: panelWindowId } : { active: true, currentWindow: true };
+    const [tab] = await chrome.tabs.query(query);
+    validateCapturableTab(tab);
+
+    capturedTabId = tab.id;
+    capturedWindowId = typeof tab.windowId === "number" ? tab.windowId : panelWindowId;
+
+    const assertStartupActive = async () => {
+      if (startupAbortedReason) throw new Error(startupAbortedReason);
+      const activeQuery = capturedWindowId !== null ? { active: true, windowId: capturedWindowId } : { active: true, currentWindow: true };
+      const [activeTab] = await chrome.tabs.query(activeQuery);
+      if (!activeTab || activeTab.id !== tab.id) {
+        startupAbortedReason = activeTab ? "Switched tab — stopped." : "Tab closed — stopped.";
+        throw new Error(startupAbortedReason);
+      }
+    };
 
     const streamId = await getTabStreamId(tab.id);
     tabStream = await openTabAudioStream(streamId);
     playback = await attachTabPlayback(tabStream);
 
     await ensureModelLoaded(model);
+    await assertStartupActive();
 
     let micWarning = "";
     pipeline = await createAudioPipeline({
@@ -702,6 +791,8 @@ async function startTranscription() {
     });
 
     if (!workerReady) throw new Error("ASR worker stopped during audio setup.");
+    await assertStartupActive();
+
     const sessionId = nextSessionId++;
     activeSessionId = sessionId;
 
@@ -710,7 +801,7 @@ async function startTranscription() {
     if (tab.id !== lastCapturedTabId || meetingKey !== lastCapturedMeetingKey || entries.length === 0) {
       speakerTimeline.reset();
     }
-    capturedTabId = tab.id;
+    capturedIsMeet = isMeet;
     lastCapturedTabId = tab.id;
     lastCapturedMeetingKey = meetingKey;
     remoteSessionStartMs = Date.now();
@@ -732,12 +823,17 @@ async function startTranscription() {
     ui.toggleBtn.classList.add("stop");
     ui.toggleBtn.disabled = false;
     setBadge("live", "Live");
+    setTargetTabDisplay(tab, true);
 
-    const targetNote = isMeet ? "Google Meet" : tab.title || "active tab";
+    const targetNote = isMeet ? "Google Meet" : describeTab(tab);
     setStatus(`Transcribing ${targetNote} (${langLabel(lang)})${micWarning}`);
   } catch (err) {
+    const abortedReason = startupAbortedReason;
+    startupAbortedReason = null;
     isRecording = false;
     activeSessionId = null;
+    capturedWindowId = null;
+    capturedIsMeet = false;
     remoteSessionStartMs = null;
     stopMeetHook();
     if (pipeline) {
@@ -748,11 +844,13 @@ async function startTranscription() {
       tabStream?.getTracks().forEach((t) => t.stop());
     }
     flushTranscriptSave();
-    setBadge("idle", "Error");
-    setStatus(err.message || String(err));
+    setBadge("idle", abortedReason ? "Ready" : "Error");
+    setStatus(abortedReason || err.message || String(err));
     setProgress(null);
     resetControlsToIdle();
+    refreshTargetTab();
   } finally {
+    startupAbortedReason = null;
     isStarting = false;
     syncClearCacheBtn();
   }
@@ -764,6 +862,8 @@ function stopTranscription(statusText = "Stopped.") {
   isRecording = false;
   pendingStop = { sessionId, statusText, cleared: false };
   activeSessionId = null;
+  capturedWindowId = null;
+  // capturedIsMeet stays set until "stopped" so trailing commit/replace events keep the right label.
   sendMeetHookMessage(capturedTabId, "MEET_HOOK_STOP");
   if (pipeline) {
     pipeline.stop();
@@ -777,6 +877,7 @@ function stopTranscription(statusText = "Stopped.") {
   syncClearCacheBtn();
   setBadge("busy", "Stopping");
   setStatus("Finishing transcript…");
+  refreshTargetTab();
   worker.postMessage({ type: "stop", sessionId });
 }
 
@@ -785,7 +886,7 @@ function buildMarkdownParts() {
   const label = Number.isNaN(headerDate.getTime())
     ? new Date().toLocaleString()
     : headerDate.toLocaleString();
-  const parts = [`# Meet Transcript (${label})\n\n`];
+  const parts = [`# Transcript (${label})\n\n`];
   for (const e of entries) {
     parts.push(`- **[${e.time}] ${entrySpeakerLabel(e)}:** ${e.text}\n`);
   }
@@ -802,6 +903,13 @@ async function boot() {
   ui.lowCpuToggle.disabled = true;
   syncClearCacheBtn();
   try {
+    try {
+      const win = await chrome.windows.getCurrent();
+      panelWindowId = typeof win?.id === "number" ? win.id : null;
+    } catch {
+      panelWindowId = null;
+    }
+    refreshTargetTab();
     setBadge("busy", "Loading");
     setStatus("Loading TinyASR WASM and VAD…");
     const [files, preferences, wasmModule, vad, para] = await Promise.all([
@@ -875,7 +983,7 @@ ui.exportBtn.addEventListener("click", () => {
   const a = document.createElement("a");
   const stamp = new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-");
   a.href = url;
-  a.download = `meet-transcript-${stamp}.md`;
+  a.download = `transcript-${stamp}.md`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
@@ -921,10 +1029,49 @@ ui.transcript.addEventListener("scroll", () => {
   autoScroll = el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
 });
 
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  if (panelWindowId !== null && activeInfo.windowId !== panelWindowId) return;
+  if (isRecording && capturedWindowId !== null && activeInfo.windowId !== capturedWindowId) return;
+  const switchedAway =
+    capturedTabId !== null &&
+    activeInfo.tabId !== capturedTabId &&
+    (capturedWindowId === null || activeInfo.windowId === capturedWindowId);
+  if (switchedAway) {
+    if (isRecording) {
+      stopTranscription("Switched tab — stopped.");
+    } else if (isStarting) {
+      startupAbortedReason = "Switched tab — stopped.";
+    }
+  }
+  chrome.tabs.get(activeInfo.tabId).then(
+    (tab) => setTargetTabDisplay(tab),
+    () => refreshTargetTab()
+  );
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo.title && !changeInfo.url) return;
+  if (panelWindowId !== null && tab?.windowId !== panelWindowId) return;
+  if (isRecording && capturedTabId !== null) {
+    if (tabId === capturedTabId) setTargetTabDisplay(tab, true);
+    return;
+  }
+  if (tab?.active) setTargetTabDisplay(tab, false);
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId !== capturedTabId) return;
+  if (isRecording) {
+    stopTranscription("Tab closed — stopped.");
+  } else if (isStarting) {
+    startupAbortedReason = "Tab closed — stopped.";
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || msg.type !== "MEET_SPEAKER") return;
   if (capturedTabId === null || sender?.tab?.id !== capturedTabId) return;
-  if (!isRecording) return;
+  if (!isRecording || !capturedIsMeet) return;
   speakerTimeline.recordSpeaker(msg.csrcId, msg.audioLevel, msg.ts);
 });
 

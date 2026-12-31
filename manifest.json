@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Meet TinyASR",
+  "name": "TinyASR",
   "version": "0.1.0",
-  "description": "Local, on-device live transcription for Google Meet using Telegram's TinyASR.",
+  "description": "Local, on-device live transcription for audio playing on the active tab, with automatic Google Meet speaker tracking.",
   "permissions": [
     "tabCapture",
     "activeTab",
@@ -18,7 +18,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Open Meet TinyASR",
+    "default_title": "Open TinyASR",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
