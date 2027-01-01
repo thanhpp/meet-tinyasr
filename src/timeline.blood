@@ -1,0 +1,246 @@
+namespace meet_tinyasr
+
+const IGNORED_CSRC: f64 = 42.0
+const MIN_AUDIO_LEVEL: f64 = 0.01
+const MERGE_GAP_MS: f64 = 600.0
+const ACTIVE_HOLD_MS: f64 = 1200.0
+const MAX_INTERVALS: u64 = 20000
+const COMPACT_AT: u64 = 4096
+const ATTRIBUTION_TOLERANCE_MS: f64 = 250.0
+const DEFAULT_WORD_DURATION_S: f64 = 0.2
+const OTHERS: u64 = 0
+
+@derive(Copy)
+struct Interval { start_ms: f64, end_ms: f64, speaker: u64 }
+
+@derive(Copy)
+struct ActiveSpeaker { speaker: u64, last_ts: f64 }
+
+/// `csrcs[i]` is speaker `i + 1`. Live intervals start at `head`, sorted by
+/// `start_ms`; `prefix_max_end[i]` is the greatest `end_ms` in `head..=i`.
+pub struct Timeline {
+    priv csrcs: Vec<f64>
+    priv intervals: Vec<Interval>
+    priv prefix_max_end: Vec<f64>
+    priv head: u64
+    priv active: Option<ActiveSpeaker>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SpeakerTag { speaker_label: str, speaker_index: u64 }
+
+pub fn Timeline.new() -> Timeline {
+    Timeline { csrcs: [], intervals: [], prefix_max_end: [], head: 0, active: .None }
+}
+
+pub fn Timeline.reset(mut t: Timeline) {
+    t.csrcs.clear()
+    t.intervals.clear()
+    t.prefix_max_end.clear()
+    t.head = 0
+    t.active = .None
+}
+
+/// `csrc: .None` is a JS `null` CSRC.
+pub fn Timeline.record_speaker(mut t: Timeline, csrc: Option<f64>, level: f64, ts: f64) {
+    if csrc is .Some(id) && !(is_integer(id) && id >= 0.0) { return }
+    if !level.is_finite() || level < 0.0 || level > 1.0 || !ts.is_finite() || ts <= 0.0 { return }
+    let .Some(id) = csrc else {
+        t.active = .None
+        return
+    }
+    if id == IGNORED_CSRC { return }
+    if level <= MIN_AUDIO_LEVEL {
+        t.active = .None
+        return
+    }
+    let speaker = t.speaker_for(id)
+    let newest = if t.active is .Some(a) { ts >= a.last_ts } else { true }
+    if newest { t.active = .Some(ActiveSpeaker { speaker, last_ts: ts }) }
+    t.insert_interval(Interval { start_ms: ts, end_ms: ts, speaker })
+}
+
+pub fn Timeline.current_speaker(t: Timeline, now_ms: f64) -> SpeakerTag {
+    speaker_tag(t.current_index(now_ms))
+}
+
+pub fn Timeline.current_index(t: Timeline, now_ms: f64) -> u64 {
+    if t.active is .Some(a) && now_ms - a.last_ts <= ACTIVE_HOLD_MS { a.speaker } else { OTHERS }
+}
+
+pub fn Timeline.attribute_words(t: Timeline, words: [Word], session_start_ms: Option<f64>) -> Vec<Segment> {
+    let speakers: Vec<u64> = Vec.with_capacity(words.len())
+    let totals: Vec<f64> = Vec.filled(t.csrcs.len() + 1, 0.0)
+    for word in words {
+        speakers.push(if word.is_newline() { OTHERS } else { t.speaker_of(word, session_start_ms, mut totals) })
+    }
+    smooth_single_word_glitches(words, mut speakers)
+    group_by_speaker(words, speakers)
+}
+
+pub fn speaker_tag(speaker: u64) -> SpeakerTag {
+    let speaker_label = if speaker == OTHERS { "Others" } else { "Speaker $speaker" }
+    SpeakerTag { speaker_label, speaker_index: speaker }
+}
+
+priv fn is_integer(x: f64) -> bool { x.is_finite() && std.f64.floor(x) == x }
+
+priv fn Timeline.speaker_for(mut t: Timeline, csrc: f64) -> u64 {
+    for i in 0..t.csrcs.len() {
+        if t.csrcs[i] == csrc { return i + 1 }
+    }
+    t.csrcs.push(csrc)
+    t.csrcs.len()
+}
+
+priv fn Timeline.insert_interval(mut t: Timeline, entry: Interval) {
+    let at = t.intervals.len()
+    while at > t.head && t.intervals[at - 1].start_ms > entry.start_ms { at = at - 1 }
+    if at > t.head && t.intervals[at - 1].speaker == entry.speaker
+        && entry.start_ms - t.intervals[at - 1].end_ms <= MERGE_GAP_MS {
+        if entry.end_ms > t.intervals[at - 1].end_ms {
+            t.intervals[at - 1].end_ms = entry.end_ms
+            t.raise_prefix_max_end(at - 1, entry.end_ms)
+        }
+    } else {
+        let before = if at > t.head { t.prefix_max_end[at - 1] } else { entry.end_ms }
+        t.intervals.insert(at, entry) ?? ()
+        t.prefix_max_end.insert(at, std.f64.max(before, entry.end_ms)) ?? ()
+        t.raise_prefix_max_end(at + 1, entry.end_ms)
+    }
+    while t.intervals.len() - t.head > MAX_INTERVALS { t.evict_oldest() }
+}
+
+priv fn Timeline.raise_prefix_max_end(mut t: Timeline, from: u64, end_ms: f64) {
+    let i = from
+    while i < t.prefix_max_end.len() && t.prefix_max_end[i] < end_ms {
+        t.prefix_max_end[i] = end_ms
+        i = i + 1
+    }
+}
+
+priv fn Timeline.evict_oldest(mut t: Timeline) {
+    t.head = t.head + 1
+    let i = t.head
+    let max_end = t.intervals[i].end_ms
+    while i < t.intervals.len() {
+        max_end = std.f64.max(max_end, t.intervals[i].end_ms)
+        if t.prefix_max_end[i] == max_end { break }
+        t.prefix_max_end[i] = max_end
+        i = i + 1
+    }
+    if t.head >= COMPACT_AT { t.compact() }
+}
+
+priv fn Timeline.compact(mut t: Timeline) {
+    let live = t.intervals.len() - t.head
+    for i in 0..live {
+        t.intervals[i] = t.intervals[i + t.head]
+        t.prefix_max_end[i] = t.prefix_max_end[i + t.head]
+    }
+    t.intervals.truncate(live)
+    t.prefix_max_end.truncate(live)
+    t.head = 0
+}
+
+/// Every live interval before the result ends before `time_ms`.
+priv fn Timeline.first_reaching(t: Timeline, time_ms: f64) -> u64 {
+    let low = t.head
+    let high = t.intervals.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if t.prefix_max_end[mid] < time_ms { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// The first speaker to reach the greatest cumulative overlap wins.
+/// `totals` is indexed by speaker and is all zeros on entry and exit.
+priv fn Timeline.best_speaker_in(t: Timeline, range_start: f64, range_end: f64, mut totals: Vec<f64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_overlap: f64 = -1.0
+    let first = t.first_reaching(range_start)
+    let after = first
+    while after < t.intervals.len() && t.intervals[after].start_ms <= range_end {
+        let iv = t.intervals[after]
+        after = after + 1
+        if iv.end_ms < range_start { continue }
+        let overlap = std.f64.min(range_end, iv.end_ms) - std.f64.max(range_start, iv.start_ms)
+        if overlap < 0.0 { continue }
+        let total = totals[iv.speaker] + overlap
+        totals[iv.speaker] = total
+        if total > best_overlap {
+            best_overlap = total
+            best = .Some(iv.speaker)
+        }
+    }
+    for i in first..after { totals[t.intervals[i].speaker] = 0.0 }
+    best
+}
+
+priv fn Timeline.speaker_of(t: Timeline, word: Word, session_start_ms: Option<f64>, mut totals: Vec<f64>) -> u64 {
+    let .Some(session) = session_start_ms else { return OTHERS }
+    let .Some(start) = word.start else { return OTHERS }
+    if !session.is_finite() || !start.is_finite() { return OTHERS }
+    let end = if word.end is .Some(e) && e.is_finite() && e >= start { e } else { start + DEFAULT_WORD_DURATION_S }
+    let from_ms = session + start * 1000.0
+    let to_ms = session + end * 1000.0
+    if t.best_speaker_in(from_ms, to_ms, mut totals) is .Some(speaker) { return speaker }
+    t.best_speaker_in(from_ms - ATTRIBUTION_TOLERANCE_MS, to_ms + ATTRIBUTION_TOLERANCE_MS, mut totals) ?? OTHERS
+}
+
+/// Neighbor runs are the runs before any smoothing.
+priv fn smooth_single_word_glitches(words: [Word], mut speakers: Vec<u64>) {
+    let run_speakers: Vec<u64> = []
+    let run_first: Vec<u64> = []
+    let run_lengths: Vec<u64> = []
+    for i in 0..words.len() {
+        if words[i].is_newline() { continue }
+        let runs = run_speakers.len()
+        if runs > 0 && run_speakers[runs - 1] == speakers[i] {
+            run_lengths[runs - 1] = run_lengths[runs - 1] + 1
+        } else {
+            run_speakers.push(speakers[i])
+            run_first.push(i)
+            run_lengths.push(1)
+        }
+    }
+    let r: u64 = 1
+    while r + 1 < run_speakers.len() {
+        let prev = run_speakers[r - 1]
+        if run_lengths[r] == 1 && prev != OTHERS && prev == run_speakers[r + 1] {
+            speakers[run_first[r]] = prev
+        }
+        r = r + 1
+    }
+}
+
+/// A newline token stays with the speaker before it.
+priv fn group_by_speaker(words: [Word], speakers: [u64]) -> Vec<Segment> {
+    let segments: Vec<Segment> = []
+    let current: Option<u64> = .None
+    let text = ""
+    for i in 0..words.len() {
+        let speaker = if words[i].is_newline() { current ?? OTHERS } else { speakers[i] }
+        if current is .Some(previous) && previous != speaker {
+            push_segment(mut segments, previous, text)
+            text = ""
+        }
+        current = .Some(speaker)
+        push_word(mut text, words[i])
+    }
+    if current is .Some(last) { push_segment(mut segments, last, text) }
+    segments
+}
+
+priv fn push_segment(mut segments: Vec<Segment>, speaker: u64, text: str) {
+    let trimmed = js_trim(text)
+    if trimmed.is_empty() { return }
+    let tag = speaker_tag(speaker)
+    segments.push(Segment {
+        speaker_label: .Some(tag.speaker_label.clone()),
+        speaker_index: .Some(speaker),
+        text: trimmed,
+    })
+}

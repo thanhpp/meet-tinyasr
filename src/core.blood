@@ -1,0 +1,335 @@
+namespace meet_tinyasr
+
+pub const HF_MODELS_BASE: str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/"
+
+pub struct Word {
+    text: str
+    start: Option<f64>
+    end: Option<f64>
+    join: bool
+}
+
+pub fn Word.is_newline(w: Word) -> bool { w.text == "\n" || w.text == "\n\n" }
+
+pub fn push_word(mut out: str, word: Word) {
+    if !word.is_newline() && !out.is_empty() && !out.ends_with("\n") && !word.join { out.push(" ") }
+    out.push(word.text)
+}
+
+pub fn format_words(words: [Word]) -> str {
+    let out = ""
+    for word in words { push_word(mut out, word) }
+    js_trim(out)
+}
+
+/// ECMAScript `String.prototype.trim`, which also removes non-ASCII spaces.
+pub fn js_trim(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        let width = next.len
+        if !is_js_space(next.c) {
+            if start == s.len() { start = at }
+            end = at + width
+        }
+        at = at + width
+    }
+    if start == s.len() { return "" }
+    s[start..end].clone()
+}
+
+priv fn is_js_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+pub fn speaker_name(channel: str) -> str { if channel == "mic" { "You" } else { "Others" } }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Segment {
+    @std.Json(omit_empty)
+    speaker_label: Option<str>
+    @std.Json(omit_empty)
+    speaker_index: Option<u64>
+    text: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Entry {
+    id: i64
+    session_id: i64
+    channel: str
+    @std.Json(omit_empty)
+    speaker_label: Option<str>
+    @std.Json(omit_empty)
+    speaker_index: Option<u64>
+    time: str
+    text: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Replacement {
+    entries: Vec<Entry>
+    upsert_ids: Vec<i64>
+    delete_ids: Vec<i64>
+    next_id: i64
+}
+
+pub struct ReplaceRequest {
+    session_id: i64
+    channel: str
+    next_id: i64
+    time: str
+}
+
+/// The first `matched` of `upsert_ids` are existing entries; the rest are new.
+pub struct ChannelPlan {
+    upsert_ids: Vec<i64>
+    delete_ids: Vec<i64>
+    matched: u64
+    next_id: i64
+}
+
+pub fn plan_channel_replacement(entries: [Entry], segment_count: u64, request: ReplaceRequest) -> ChannelPlan {
+    let plan = ChannelPlan { upsert_ids: [], delete_ids: [], matched: 0, next_id: request.next_id }
+    for entry in entries {
+        if !entry.belongs_to(request) { continue }
+        if plan.matched < segment_count {
+            plan.upsert_ids.push(entry.id)
+            plan.matched = plan.matched + 1
+        } else {
+            plan.delete_ids.push(entry.id)
+        }
+    }
+    for _ in plan.matched..segment_count {
+        plan.upsert_ids.push(plan.next_id)
+        plan.next_id = plan.next_id + 1
+    }
+    plan
+}
+
+/// The content that `upsert_ids[k]` receives.
+pub fn upsert_segment(plan: ChannelPlan, segments: [Segment], k: u64, channel: str) -> Segment {
+    let segment = segments[k].clone()
+    if k >= plan.matched {
+        segment.speaker_label = .Some(segment.speaker_label.clone() ?? speaker_name(channel))
+        segment.speaker_index = .Some(segment.speaker_index ?? 0)
+    }
+    segment
+}
+
+/// Matching entries keep `id` and `time`; other entries keep their position.
+pub fn apply_channel_replacement(
+    move entries: Vec<Entry>,
+    plan: ChannelPlan,
+    segments: [Segment],
+    request: ReplaceRequest,
+) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let used: u64 = 0
+    for entry in move entries {
+        if !entry.belongs_to(request) {
+            out.push(move entry)
+        } else if used < plan.matched {
+            let segment = upsert_segment(plan, segments, used, request.channel)
+            used = used + 1
+            entry.text = segment.text.clone()
+            entry.speaker_label = segment.speaker_label.clone()
+            entry.speaker_index = segment.speaker_index
+            out.push(move entry)
+        }
+    }
+    for k in used..plan.upsert_ids.len() {
+        let segment = upsert_segment(plan, segments, k, request.channel)
+        out.push(Entry {
+            id: plan.upsert_ids[k],
+            session_id: request.session_id,
+            channel: request.channel.clone(),
+            speaker_label: segment.speaker_label.clone(),
+            speaker_index: segment.speaker_index,
+            time: request.time.clone(),
+            text: segment.text.clone(),
+        })
+    }
+    out
+}
+
+pub fn replace_channel_segments(move entries: Vec<Entry>, segments: [Segment], request: ReplaceRequest) -> Replacement {
+    let plan = plan_channel_replacement(entries, segments.len(), request)
+    Replacement {
+        entries: apply_channel_replacement(move entries, plan, segments, request),
+        upsert_ids: plan.upsert_ids.clone(),
+        delete_ids: plan.delete_ids.clone(),
+        next_id: plan.next_id,
+    }
+}
+
+priv fn Entry.belongs_to(e: Entry, request: ReplaceRequest) -> bool {
+    e.session_id == request.session_id && e.channel == request.channel
+}
+
+/// `next_id` is greater than the id of every appended entry.
+pub struct Transcript {
+    next_id: i64
+    entries: Vec<Entry>
+}
+
+pub fn Transcript.new(next_id: i64) -> Transcript { Transcript { next_id, entries: [] } }
+
+pub fn Transcript.reset(mut t: Transcript, next_id: i64) {
+    t.next_id = next_id
+    t.entries.clear()
+}
+
+pub fn Transcript.append(mut t: Transcript, move entry: Entry) {
+    if entry.id >= t.next_id { t.next_id = entry.id + 1 }
+    t.entries.push(move entry)
+}
+
+pub fn Transcript.apply(mut t: Transcript, plan: ChannelPlan, segments: [Segment], request: ReplaceRequest) {
+    t.entries = apply_channel_replacement(std.mem.take(mut t.entries), plan, segments, request)
+    t.next_id = plan.next_id
+}
+
+pub fn build_markdown(label: str, entries: [Entry]) -> str {
+    let out = "# Transcript ($label)\n\n"
+    for entry in entries {
+        let speaker = entry.speaker_label.clone() ?? ""
+        if speaker.is_empty() { speaker = speaker_name(entry.channel) }
+        out.push("- **[${entry.time}] $speaker:** ${entry.text}\n")
+    }
+    out
+}
+
+/// A stored legacy value; `.None` is a missing or wrongly typed field.
+pub struct LegacyEntry {
+    id: Option<f64>
+    session_id: Option<f64>
+    channel: Option<str>
+    time: Option<str>
+    text: Option<str>
+}
+
+pub fn normalize_legacy_entries(raw: [LegacyEntry]) -> Vec<Entry> {
+    let max_id: i64 = 0
+    for item in raw {
+        if !item.is_valid() { continue }
+        if integer_of(item.id) is .Some(id) && id > max_id { max_id = id }
+    }
+    let seen: Set<i64> = Set.new()
+    let out: Vec<Entry> = []
+    for item in raw {
+        if !item.is_valid() { continue }
+        let id = integer_of(item.id) ?? 0
+        if id <= 0 || seen.contains(id) {
+            max_id = max_id + 1
+            id = max_id
+        }
+        seen.insert(id)
+        out.push(Entry {
+            id,
+            session_id: integer_of(item.session_id) ?? 0,
+            channel: item.channel.clone() ?? "",
+            speaker_label: .None,
+            speaker_index: .None,
+            time: item.time.clone() ?? "",
+            text: item.text.clone() ?? "",
+        })
+    }
+    out
+}
+
+priv fn LegacyEntry.is_valid(e: LegacyEntry) -> bool {
+    let has_text = if e.text is .Some(text) { !text.is_empty() } else { false }
+    let has_channel = if e.channel is .Some(c) { c == "remote" || c == "mic" } else { false }
+    has_text && has_channel
+}
+
+pub fn integer_of(value: Option<f64>) -> Option<i64> {
+    let .Some(x) = value else { return .None }
+    if x.is_finite() && std.f64.floor(x) == x { .Some(x.to_i64()) } else { .None }
+}
+
+@derive(std.Json)
+pub struct ModelFile { file: str, mb: f64 }
+
+@derive(std.Json)
+pub struct SupportFiles { vad: ModelFile, para: ModelFile }
+
+@derive(std.Json)
+pub struct Model { file: str, name: str, langs: Vec<str>, mb: f64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Catalog {
+    hf_models_base: str
+    support_files: SupportFiles
+    models: Vec<Model>
+    lang_labels: Map<str, str>
+}
+
+pub fn catalog() -> Catalog {
+    Catalog {
+        hf_models_base: HF_MODELS_BASE.clone(),
+        support_files: support_files(),
+        models: models(),
+        lang_labels: lang_labels(),
+    }
+}
+
+pub fn support_files() -> SupportFiles {
+    SupportFiles {
+        vad: ModelFile { file: "silero_vad.onnx", mb: 1.9 },
+        para: ModelFile { file: "tinypar.tpar", mb: 0.7 },
+    }
+}
+
+pub fn models() -> Vec<Model> {
+    [
+        model("en-ru-uk.tzf", "English / Russian / Ukrainian", "en ru uk", 33.4),
+        model("vi.tzf", "Vietnamese", "vi", 35.1),
+        model("en-es-it-pt.tzf", "Spanish / Italian / Portuguese", "es it pt", 32.2),
+        model("fr-de.tzf", "French / German", "fr de", 32.3),
+        model("zh.tzf", "Chinese (Simplified / Traditional)", "zh-Hans zh-Hant", 37.2),
+        model("ja.tzf", "Japanese", "ja ja-Hira ja-Kana", 37.0),
+        model("ko.tzf", "Korean", "ko", 36.0),
+        model("id-ms.tzf", "Indonesian / Malay", "id ms", 31.3),
+        model("th-lo.tzf", "Thai / Lao", "th lo", 35.1),
+        model("hi-mr-ur.tzf", "Hindi / Marathi / Urdu", "hi hi-Deva mr mr-Deva ur", 31.8),
+        model("ar.tzf", "Arabic", "ar ar-EG ar-Levantine ar-Gulf", 31.3),
+        model("nl-sv-no-da-is-af.tzf", "Dutch / Swedish / Norwegian / Danish", "nl sv no-Bokmål no-Nynorsk da is af", 36.5),
+        model("pl-cs-sk.tzf", "Polish / Czech / Slovak", "pl cs sk", 31.8),
+        model("tr-az.tzf", "Turkish / Azerbaijani", "tr az", 31.3),
+        model("yue.tzf", "Cantonese", "yue", 37.9),
+    ]
+}
+
+priv fn model(file: str, name: str, langs: str, mb: f64) -> Model {
+    Model { file: file.clone(), name: name.clone(), langs: langs.split(" "), mb }
+}
+
+pub fn lang_labels() -> Map<str, str> {
+    let labels: Map<str, str> = Map.new()
+    let pairs = [
+        ("en", "English"), ("vi", "Vietnamese"), ("ru", "Russian"), ("uk", "Ukrainian"),
+        ("es", "Spanish"), ("it", "Italian"), ("pt", "Portuguese"), ("fr", "French"), ("de", "German"),
+        ("zh-Hans", "Chinese (Simplified)"), ("zh-Hant", "Chinese (Traditional)"),
+        ("ja", "Japanese (Standard)"), ("ja-Hira", "Japanese (Hiragana)"), ("ja-Kana", "Japanese (Katakana)"),
+        ("ko", "Korean"), ("id", "Indonesian"), ("ms", "Malay"), ("th", "Thai"), ("lo", "Lao"),
+        ("hi", "Hindi"), ("hi-Deva", "Hindi (Devanagari)"), ("mr", "Marathi"), ("mr-Deva", "Marathi (Devanagari)"),
+        ("ur", "Urdu"), ("ar", "Arabic (Standard)"), ("ar-EG", "Arabic (Egypt)"),
+        ("ar-Levantine", "Arabic (Levantine)"), ("ar-Gulf", "Arabic (Gulf)"), ("nl", "Dutch"), ("sv", "Swedish"),
+        ("no-Bokmål", "Norwegian (Bokmål)"), ("no-Nynorsk", "Norwegian (Nynorsk)"), ("da", "Danish"),
+        ("is", "Icelandic"), ("af", "Afrikaans"), ("pl", "Polish"), ("cs", "Czech"), ("sk", "Slovak"),
+        ("tr", "Turkish"), ("az", "Azerbaijani"), ("yue", "Cantonese"),
+    ]
+    for (code, label) in pairs { labels.insert(code.clone(), label.clone()) }
+    labels
+}
+
+pub fn lang_label(code: str) -> str { lang_labels().lookup(code.clone()) ?? code.clone() }

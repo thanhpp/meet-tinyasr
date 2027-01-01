@@ -1,11 +1,4 @@
-import {
-  MODELS,
-  SUPPORT_FILES,
-  clearModelCache,
-  fetchCachedModel,
-  langLabel,
-  listCachedModels,
-} from "./models.js";
+import { clearModelCache, fetchCachedModel, listCachedModels } from "./models.js";
 import {
   attachTabPlayback,
   createAudioPipeline,
@@ -14,33 +7,16 @@ import {
   validateCapturableTab,
 } from "./audio-capture.js";
 import { clearTranscript, loadTranscript, saveTranscriptChanges } from "./transcript-store.js";
-import { createSpeakerTimeline } from "./speaker-timeline.js";
+import { createWasmClient, mergeReplacement } from "./wasm-client.js";
 
 const SAVE_DEBOUNCE_MS = 300;
-const $ = (id) => document.getElementById(id);
+const CMD_KEY = "meet_tinyasr:cmd";
+const META_KEY = "meet_tinyasr:meta";
+const ENTRIES_KEY = "meet_tinyasr:entries";
+const REV_KEY = "meet_tinyasr:rev";
 
-const ui = {
-  badge: $("badge"),
-  status: $("status"),
-  targetTab: $("targetTab"),
-  progressWrap: $("progressWrap"),
-  progressBar: $("progressBar"),
-  progressText: $("progressText"),
-  modelSelect: $("modelSelect"),
-  langSelect: $("langSelect"),
-  micToggle: $("micToggle"),
-  lowCpuToggle: $("lowCpuToggle"),
-  toggleBtn: $("toggleBtn"),
-  transcript: $("transcript"),
-  emptyState: $("emptyState"),
-  entriesList: $("entriesList"),
-  partialRemote: $("partialRemote"),
-  partialMic: $("partialMic"),
-  copyBtn: $("copyBtn"),
-  exportBtn: $("exportBtn"),
-  clearBtn: $("clearBtn"),
-  clearCacheBtn: $("clearCacheBtn"),
-};
+let wasm = null;
+let catalog = null;
 
 let worker = null;
 let workerReady = false;
@@ -66,7 +42,6 @@ let startupAbortedReason = null;
 let lastCapturedTabId = null;
 let lastCapturedMeetingKey = null;
 let remoteSessionStartMs = null;
-const speakerTimeline = createSpeakerTimeline();
 
 // reqId -> { resolve, reject, file }
 const pendingLoadResolvers = new Map();
@@ -81,50 +56,176 @@ let transcriptWrite = Promise.resolve();
 let clearPending = false;
 const dirtyEntryIds = new Set();
 const deletedEntryIds = new Set();
-const entryNodes = new Map();
 
 const partials = {
   remote: { open: "", tail: "" },
   mic: { open: "", tail: "" },
 };
 
-function initPartialNode(root, channel) {
-  const meta = document.createElement("div");
-  meta.className = "entry-meta";
-
-  const speaker = document.createElement("span");
-  speaker.className = `speaker ${channel}`;
-  speaker.textContent = speakerName(channel);
-
-  const ts = document.createElement("span");
-  ts.className = "time";
-  ts.textContent = "live";
-
-  meta.append(speaker, ts);
-
-  const body = document.createElement("div");
-  body.className = "entry-text";
-  const openNode = document.createTextNode("");
-  const tailEl = document.createElement("span");
-  tailEl.className = "tail";
-  body.append(openNode, tailEl);
-
-  root.replaceChildren(meta, body);
-  return { root, speakerEl: speaker, openNode, tailEl };
-}
-
-const partialEls = {
-  remote: initPartialNode(ui.partialRemote, "remote"),
-  mic: initPartialNode(ui.partialMic, "mic"),
+const view = {
+  badge: { kind: "idle", label: "Idle" },
+  status: "Initializing TinyASR WASM…",
+  targetTab: "",
+  progress: { visible: false, value: 0, max: 1, text: "" },
+  modelIndex: 0,
+  lang: "en",
+  mic: true,
+  lowCpu: true,
+  settingsDisabled: true,
+  toggle: { stop: false, disabled: true },
+  partials: { remote: partialView("remote"), mic: partialView("mic") },
 };
 
+const originalSetItem = Storage.prototype.setItem;
+let metaRev = 0;
+let entriesRev = 0;
+let lastMetaBody = "";
+let lastEntriesBody = "";
+let lastRevText = null;
+let entriesStale = true;
+let publishedEntries = [];
+let stateWriteScheduled = false;
+
+function speakerName(channel) {
+  return channel === "mic" ? "You" : "Others";
+}
+
+function speakerClass(channel, speakerIndex) {
+  const color =
+    channel === "remote" && speakerIndex > 0 ? ` speaker-color-${((speakerIndex - 1) % 6) + 1}` : "";
+  return `speaker ${channel}${color}`;
+}
+
+function partialView(channel, speaker = speakerName(channel), speakerIndex = 0, open = "", tail = "") {
+  return {
+    visible: Boolean(open || tail),
+    speaker,
+    speakerClass: speakerClass(channel, speakerIndex),
+    open,
+    tail: tail ? (open ? " " : "") + tail : "",
+  };
+}
+
+function hasAnyPartial() {
+  return Boolean(
+    partials.remote.open || partials.remote.tail || partials.mic.open || partials.mic.tail
+  );
+}
+
+function currentModel() {
+  return catalog?.models[view.modelIndex];
+}
+
+function langLabel(code) {
+  return catalog?.langLabels[code] || code;
+}
+
+function clearCacheDisabled() {
+  return isBooting || isStarting || isRecording || pendingStop !== null || isClearingCache;
+}
+
+function buildMeta() {
+  const hasContent = entries.length > 0;
+  return {
+    badge: view.badge,
+    status: view.status,
+    targetTab: view.targetTab,
+    progress: view.progress,
+    models: (catalog?.models ?? []).map((m, index) => ({
+      value: String(index),
+      label: `${m.name}${cachedFiles.has(m.file) ? " [cached]" : ` (~${m.mb.toFixed(0)} MB)`}`,
+    })),
+    model: String(view.modelIndex),
+    langs: (currentModel()?.langs ?? []).map((code) => ({ value: code, label: langLabel(code) })),
+    lang: view.lang,
+    mic: view.mic,
+    lowCpu: view.lowCpu,
+    toggle: {
+      label: view.toggle.stop ? "Stop" : "Start",
+      stop: view.toggle.stop,
+      disabled: view.toggle.disabled,
+    },
+    disabled: {
+      settings: view.settingsDisabled,
+      copy: !hasContent,
+      exportMd: !hasContent,
+      clear: !hasContent && !hasAnyPartial(),
+      clearCache: clearCacheDisabled(),
+    },
+    emptyVisible: !hasContent && !hasAnyPartial(),
+    partials: view.partials,
+  };
+}
+
+function entryView(e) {
+  return {
+    id: e.id,
+    speaker: e.speakerLabel || speakerName(e.channel),
+    speakerClass: speakerClass(e.channel, e.speakerIndex),
+    time: e.time,
+    text: e.text,
+  };
+}
+
+function writeState() {
+  stateWriteScheduled = false;
+  const metaBody = JSON.stringify(buildMeta());
+  let entriesBody = lastEntriesBody;
+  if (entriesStale) {
+    entriesStale = false;
+    publishedEntries = entries.map(entryView);
+    entriesBody = JSON.stringify(publishedEntries);
+  }
+  let metaChanged = metaBody !== lastMetaBody;
+  let entriesChanged = entriesBody !== lastEntriesBody;
+  if (!metaChanged && !entriesChanged) return;
+  // Panels in other windows share these keys; rewrite both halves over their state.
+  if (localStorage.getItem(REV_KEY) !== lastRevText) metaChanged = entriesChanged = true;
+  if (metaChanged) metaRev += 1;
+  if (entriesChanged) entriesRev += 1;
+  lastMetaBody = metaBody;
+  for (;;) {
+    lastEntriesBody = entriesBody;
+    try {
+      if (entriesChanged) {
+        originalSetItem.call(localStorage, ENTRIES_KEY, `{"entriesRev":${entriesRev},"entries":${entriesBody}}`);
+      }
+      if (metaChanged) {
+        originalSetItem.call(localStorage, META_KEY, `{"metaRev":${metaRev},${metaBody.slice(1)}`);
+      }
+      lastRevText = `${metaRev}:${entriesRev}`;
+      originalSetItem.call(localStorage, REV_KEY, lastRevText);
+      return;
+    } catch (err) {
+      if (!publishedEntries.length) {
+        console.error("[TinyASR] Could not publish UI state:", err);
+        return;
+      }
+      // localStorage quota: only the newest entries are rendered; the transcript stays complete.
+      publishedEntries = publishedEntries.slice(Math.ceil(publishedEntries.length / 2));
+      entriesBody = JSON.stringify(publishedEntries);
+      if (!entriesChanged) {
+        entriesRev += 1;
+        entriesChanged = true;
+      }
+    }
+  }
+}
+
+function touch() {
+  if (stateWriteScheduled) return;
+  stateWriteScheduled = true;
+  queueMicrotask(writeState);
+}
+
 function setBadge(kind, label) {
-  ui.badge.className = `badge ${kind}`;
-  ui.badge.textContent = label;
+  view.badge = { kind, label };
+  touch();
 }
 
 function setStatus(text) {
-  ui.status.textContent = text;
+  view.status = text;
+  touch();
 }
 
 function describeTab(tab) {
@@ -144,16 +245,8 @@ function describeTab(tab) {
 
 function setTargetTabDisplay(tab, recording = isRecording) {
   const label = describeTab(tab);
-  if (!label) {
-    ui.targetTab.hidden = true;
-    ui.targetTab.textContent = "";
-    ui.targetTab.title = "";
-    return;
-  }
-  const text = `${recording ? "Recording" : "Tab"}: ${label}`;
-  ui.targetTab.textContent = text;
-  ui.targetTab.title = text;
-  ui.targetTab.hidden = false;
+  view.targetTab = label ? `${recording ? "Recording" : "Tab"}: ${label}` : "";
+  touch();
 }
 
 async function refreshTargetTab(tab = null) {
@@ -171,52 +264,26 @@ async function refreshTargetTab(tab = null) {
 
 function setProgress(received, total, force = false) {
   if (received === null) {
-    ui.progressWrap.hidden = true;
+    view.progress = { visible: false, value: 0, max: 1, text: "" };
     lastProgressAt = -Infinity;
+    touch();
     return;
   }
   const now = performance.now();
   if (received > 0 && !force && now - lastProgressAt < 100) return;
   lastProgressAt = now;
-  ui.progressWrap.hidden = false;
-  ui.progressBar.max = Math.max(total || 1, received);
-  ui.progressBar.value = received;
-  ui.progressText.textContent = `${(received / 1e6).toFixed(1)} / ${(ui.progressBar.max / 1e6).toFixed(1)} MB`;
+  const max = Math.max(total || 1, received);
+  view.progress = {
+    visible: true,
+    value: received,
+    max,
+    text: `${(received / 1e6).toFixed(1)} / ${(max / 1e6).toFixed(1)} MB`,
+  };
+  touch();
 }
 
 function formatTime(date = new Date()) {
   return date.toTimeString().slice(0, 8);
-}
-
-function formatWords(words) {
-  let out = "";
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    if (w.text === "\n" || w.text === "\n\n") {
-      out += w.text;
-    } else {
-      if (out && !out.endsWith("\n") && !w.join) out += " ";
-      out += w.text;
-    }
-  }
-  return out.trim();
-}
-
-function speakerName(channel) {
-  return channel === "mic" ? "You" : "Others";
-}
-
-function entrySpeakerLabel(entry) {
-  return entry.speakerLabel || speakerName(entry.channel);
-}
-
-function applySpeakerBadge(el, channel, speakerLabel, speakerIndex) {
-  let cls = `speaker ${channel}`;
-  if (channel === "remote" && speakerIndex > 0) {
-    cls += ` speaker-color-${((speakerIndex - 1) % 6) + 1}`;
-  }
-  el.className = cls;
-  el.textContent = speakerLabel;
 }
 
 function sendMeetHookMessage(tabId, type) {
@@ -247,37 +314,10 @@ function stopMeetHook() {
   sendMeetHookMessage(tabId, "MEET_HOOK_STOP");
 }
 
-function syncClearCacheBtn() {
-  ui.clearCacheBtn.disabled = isBooting || isStarting || isRecording || pendingStop !== null || isClearingCache;
-}
-
 function resetControlsToIdle() {
-  ui.toggleBtn.textContent = "Start";
-  ui.toggleBtn.classList.remove("stop");
-  ui.toggleBtn.disabled = !workerReady;
-  ui.modelSelect.disabled = false;
-  ui.langSelect.disabled = false;
-  ui.micToggle.disabled = false;
-  ui.lowCpuToggle.disabled = false;
-  syncClearCacheBtn();
-}
-
-function hasAnyPartial() {
-  return Boolean(
-    partials.remote.open || partials.remote.tail || partials.mic.open || partials.mic.tail
-  );
-}
-
-function updateFooterButtons() {
-  const hasContent = entries.length > 0;
-  ui.copyBtn.disabled = !hasContent;
-  ui.exportBtn.disabled = !hasContent;
-  ui.clearBtn.disabled = !hasContent && !hasAnyPartial();
-}
-
-function syncTranscriptChrome() {
-  ui.emptyState.hidden = entries.length > 0 || hasAnyPartial();
-  updateFooterButtons();
+  view.toggle = { stop: false, disabled: !workerReady };
+  view.settingsDisabled = false;
+  touch();
 }
 
 function scrollToBottomIfNeeded() {
@@ -285,51 +325,24 @@ function scrollToBottomIfNeeded() {
   scrollPending = true;
   requestAnimationFrame(() => {
     scrollPending = false;
-    if (autoScroll) ui.transcript.scrollTop = ui.transcript.scrollHeight;
+    const transcript = document.getElementById("transcript");
+    if (autoScroll && transcript) transcript.scrollTop = transcript.scrollHeight;
   });
 }
 
-function createEntryNode(entry) {
-  const div = document.createElement("div");
-  div.className = "entry";
-  div.dataset.entryId = String(entry.id);
-
-  const meta = document.createElement("div");
-  meta.className = "entry-meta";
-
-  const speaker = document.createElement("span");
-  applySpeakerBadge(speaker, entry.channel, entrySpeakerLabel(entry), entry.speakerIndex);
-
-  const ts = document.createElement("span");
-  ts.className = "time";
-  ts.textContent = entry.time;
-
-  meta.append(speaker, ts);
-
-  const body = document.createElement("div");
-  body.className = "entry-text";
-  body.textContent = entry.text;
-
-  div.append(meta, body);
-  entryNodes.set(entry.id, { entry, node: div, speakerEl: speaker, body });
-  return div;
-}
-
 function renderPartial(channel) {
-  const p = partials[channel];
-  const el = partialEls[channel];
-  const hasText = Boolean(p.open || p.tail);
-  el.root.hidden = !hasText;
-  if (hasText) {
-    if (channel === "remote") {
-      const { speakerLabel, speakerIndex } = capturedIsMeet
-        ? speakerTimeline.currentSpeaker()
-        : { speakerLabel: "Tab", speakerIndex: 0 };
-      applySpeakerBadge(el.speakerEl, "remote", speakerLabel, speakerIndex);
+  const { open, tail } = partials[channel];
+  let speaker = speakerName(channel);
+  let speakerIndex = 0;
+  if (channel === "remote" && (open || tail)) {
+    if (capturedIsMeet) {
+      ({ speakerLabel: speaker, speakerIndex } = wasm.currentSpeaker());
+    } else {
+      speaker = "Tab";
     }
-    el.openNode.nodeValue = p.open;
-    el.tailEl.textContent = p.tail ? (p.open ? " " : "") + p.tail : "";
   }
+  view.partials[channel] = partialView(channel, speaker, speakerIndex, open, tail);
+  touch();
 }
 
 function clearPartials() {
@@ -339,23 +352,10 @@ function clearPartials() {
   renderPartial("mic");
 }
 
-function rebuildEntriesDom() {
-  entryNodes.clear();
-  const frag = document.createDocumentFragment();
-  for (const entry of entries) {
-    frag.append(createEntryNode(entry));
-  }
-  ui.entriesList.replaceChildren(frag);
-  renderPartial("remote");
-  renderPartial("mic");
-  syncTranscriptChrome();
-  scrollToBottomIfNeeded();
-}
-
 function appendEntry(sessionId, channel, text, speakerLabel = speakerName(channel), speakerIndex = 0) {
   if (!startedAt) startedAt = new Date().toISOString();
   const entry = {
-    id: nextEntryId++,
+    id: nextEntryId,
     sessionId,
     channel,
     speakerLabel,
@@ -363,48 +363,28 @@ function appendEntry(sessionId, channel, text, speakerLabel = speakerName(channe
     time: formatTime(),
     text,
   };
+  try {
+    wasm.appendEntry(entry);
+  } catch (err) {
+    console.error("[TinyASR] transcript cache append failed:", err);
+  }
+  nextEntryId += 1;
   entries.push(entry);
   dirtyEntryIds.add(entry.id);
-  ui.entriesList.append(createEntryNode(entry));
-}
-
-function deleteEntryNode(entry) {
-  const record = entryNodes.get(entry.id);
-  if (record) {
-    record.node.remove();
-    entryNodes.delete(entry.id);
-  }
-  dirtyEntryIds.delete(entry.id);
-  deletedEntryIds.add(entry.id);
-}
-
-function updateEntry(entry, text, speakerLabel, speakerIndex) {
-  entry.text = text;
-  entry.speakerLabel = speakerLabel;
-  entry.speakerIndex = speakerIndex;
-  const record = entryNodes.get(entry.id);
-  if (record) {
-    record.body.textContent = text;
-    applySpeakerBadge(record.speakerEl, entry.channel, speakerLabel, speakerIndex);
-  }
-  dirtyEntryIds.add(entry.id);
+  entriesStale = true;
 }
 
 function replaceChannelSegments(sessionId, channel, segments) {
-  let segIdx = 0;
-  entries = entries.filter((entry) => {
-    if (entry.sessionId !== sessionId || entry.channel !== channel) return true;
-    if (segIdx < segments.length) {
-      const seg = segments[segIdx++];
-      updateEntry(entry, seg.text, seg.speakerLabel, seg.speakerIndex);
-      return true;
-    }
-    deleteEntryNode(entry);
-    return false;
-  });
-  for (; segIdx < segments.length; segIdx++) {
-    const seg = segments[segIdx];
-    appendEntry(sessionId, channel, seg.text, seg.speakerLabel, seg.speakerIndex);
+  const replacement = wasm.replaceChannel({ sessionId, channel, time: formatTime(), segments });
+  const merged = mergeReplacement(entries, replacement);
+  if (merged.appended && !startedAt) startedAt = new Date().toISOString();
+  entries = merged.entries;
+  entriesStale = true;
+  nextEntryId = replacement.nextId;
+  for (const { id } of replacement.upserts) dirtyEntryIds.add(id);
+  for (const id of replacement.deleteIds) {
+    dirtyEntryIds.delete(id);
+    deletedEntryIds.add(id);
   }
 }
 
@@ -428,7 +408,7 @@ async function persistTranscript() {
     clearPending = false;
   }
   if (!dirtyEntryIds.size && !deletedEntryIds.size) return;
-  const upsertEntries = Array.from(dirtyEntryIds, (id) => entryNodes.get(id).entry);
+  const upsertEntries = entries.filter((entry) => dirtyEntryIds.has(entry.id));
   const deleteIds = [...deletedEntryIds];
   dirtyEntryIds.clear();
   deletedEntryIds.clear();
@@ -436,8 +416,9 @@ async function persistTranscript() {
     await saveTranscriptChanges({ upsertEntries, deleteIds, startedAt });
   } catch (err) {
     if (!clearPending) {
+      const present = new Set(entries.map((entry) => entry.id));
       for (const { id } of upsertEntries) {
-        if (entryNodes.has(id)) dirtyEntryIds.add(id);
+        if (present.has(id)) dirtyEntryIds.add(id);
       }
       for (const id of deleteIds) deletedEntryIds.add(id);
     }
@@ -452,45 +433,24 @@ function restoreTranscript(saved) {
     nextEntryId = Math.max(nextEntryId, entry.id + 1);
     nextSessionId = Math.max(nextSessionId, entry.sessionId + 1);
   }
-  rebuildEntriesDom();
+  wasm.invalidateTranscript();
+  entriesStale = true;
+  touch();
 }
 
-function populateModels() {
-  const prev = ui.modelSelect.value;
-  ui.modelSelect.innerHTML = "";
-  MODELS.forEach((m, idx) => {
-    const opt = document.createElement("option");
-    opt.value = String(idx);
-    const tag = cachedFiles.has(m.file) ? " [cached]" : ` (~${m.mb.toFixed(0)} MB)`;
-    opt.textContent = `${m.name}${tag}`;
-    ui.modelSelect.append(opt);
-  });
-  if (prev !== "" && Number(prev) < MODELS.length) {
-    ui.modelSelect.value = prev;
-  }
-}
-
-function populateLangs(preferredLang = null) {
-  const model = MODELS[Number(ui.modelSelect.value)] || MODELS[0];
-  const prev = preferredLang || ui.langSelect.value;
-  ui.langSelect.innerHTML = "";
-  for (const code of model.langs) {
-    const opt = document.createElement("option");
-    opt.value = code;
-    opt.textContent = langLabel(code);
-    ui.langSelect.append(opt);
-  }
-  ui.langSelect.value = model.langs.includes(prev) ? prev : model.langs[0];
+function selectLang(preferred) {
+  const langs = currentModel().langs;
+  view.lang = langs.includes(preferred) ? preferred : langs[0];
+  touch();
 }
 
 async function savePreferences() {
-  const model = MODELS[Number(ui.modelSelect.value)] || MODELS[0];
   try {
     await chrome.storage.local.set({
-      modelFile: model.file,
-      lang: ui.langSelect.value,
-      includeMic: ui.micToggle.checked,
-      lowCpu: ui.lowCpuToggle.checked,
+      modelFile: currentModel().file,
+      lang: view.lang,
+      includeMic: view.mic,
+      lowCpu: view.lowCpu,
     });
   } catch (err) {
     setStatus(`Could not save preferences: ${err.message || err}`);
@@ -498,13 +458,10 @@ async function savePreferences() {
 }
 
 function applyPreferences(saved) {
-  const idx = MODELS.findIndex((m) => m.file === saved.modelFile);
-  ui.modelSelect.value = String(idx >= 0 ? idx : 0);
-  populateLangs(saved.lang || "en");
-  if (typeof saved.includeMic === "boolean") {
-    ui.micToggle.checked = saved.includeMic;
-  }
-  ui.lowCpuToggle.checked = saved.lowCpu !== false;
+  view.modelIndex = Math.max(0, catalog.models.findIndex((m) => m.file === saved.modelFile));
+  selectLang(saved.lang || "en");
+  if (typeof saved.includeMic === "boolean") view.mic = saved.includeMic;
+  view.lowCpu = saved.lowCpu !== false;
 }
 
 async function compileWasmFile(path) {
@@ -534,77 +491,52 @@ function rejectAllPendingLoads(err) {
   pendingLoadResolvers.clear();
 }
 
+function remoteSegments(words) {
+  if (capturedIsMeet) {
+    return wasm.attributeWords(words, remoteSessionStartMs).filter((seg) => seg.text);
+  }
+  return plainSegments(words, "Tab");
+}
+
+function plainSegments(words, speakerLabel) {
+  const text = wasm.formatWords(words);
+  return text ? [{ speakerLabel, speakerIndex: 0, text }] : [];
+}
+
 function handleWorkerEvents(sessionId, channel, evList, allowPartial) {
   if (channel !== "remote" && channel !== "mic") return;
   let committedChanged = false;
   let partialChanged = false;
 
   for (const ev of evList) {
-    if (ev.type === "commit") {
-      if (channel === "remote") {
-        if (capturedIsMeet) {
-          const segments = speakerTimeline.attributeWords(ev.words || [], remoteSessionStartMs);
-          for (const seg of segments) {
-            if (seg.text) {
-              appendEntry(sessionId, "remote", seg.text, seg.speakerLabel, seg.speakerIndex);
-              committedChanged = true;
-            }
-          }
-        } else {
-          const text = formatWords(ev.words || []);
-          if (text) {
-            appendEntry(sessionId, "remote", text, "Tab", 0);
-            committedChanged = true;
-          }
-        }
+    if (ev.type === "commit" || ev.type === "replace") {
+      const words = ev.words || [];
+      const segments = channel === "remote" ? remoteSegments(words) : plainSegments(words, "You");
+      if (ev.type === "replace") {
+        replaceChannelSegments(sessionId, channel, segments);
+        committedChanged = true;
       } else {
-        const text = formatWords(ev.words || []);
-        if (text) {
-          appendEntry(sessionId, "mic", text, "You", 0);
+        for (const seg of segments) {
+          appendEntry(sessionId, channel, seg.text, seg.speakerLabel, seg.speakerIndex);
           committedChanged = true;
         }
       }
       partials[channel] = { open: "", tail: "" };
       partialChanged = true;
-    } else if (ev.type === "replace") {
-      if (channel === "remote") {
-        if (capturedIsMeet) {
-          const segments = speakerTimeline.attributeWords(ev.words || [], remoteSessionStartMs);
-          replaceChannelSegments(sessionId, "remote", segments.filter((seg) => seg.text));
-        } else {
-          const text = formatWords(ev.words || []);
-          replaceChannelSegments(
-            sessionId,
-            "remote",
-            text ? [{ speakerLabel: "Tab", speakerIndex: 0, text }] : []
-          );
-        }
-      } else {
-        const text = formatWords(ev.words || []);
-        replaceChannelSegments(
-          sessionId,
-          "mic",
-          text ? [{ speakerLabel: "You", speakerIndex: 0, text }] : []
-        );
-      }
-      committedChanged = true;
-      partials[channel] = { open: "", tail: "" };
-      partialChanged = true;
     } else if (ev.type === "partial" && allowPartial) {
       partials[channel] = {
-        open: formatWords(ev.open || []),
-        tail: formatWords(ev.tail || []),
+        open: wasm.formatWords(ev.open || []),
+        tail: wasm.formatWords(ev.tail || []),
       };
       partialChanged = true;
     }
   }
 
   if (partialChanged) renderPartial(channel);
-  if (committedChanged || partialChanged) {
-    syncTranscriptChrome();
-    scrollToBottomIfNeeded();
+  if (committedChanged) {
+    touch();
+    scheduleTranscriptSave();
   }
-  if (committedChanged) scheduleTranscriptSave();
 }
 
 function haltRecordingOnError(statusText) {
@@ -620,7 +552,6 @@ function haltRecordingOnError(statusText) {
     pipeline = null;
   }
   clearPartials();
-  syncTranscriptChrome();
   resetControlsToIdle();
   setBadge("idle", "Error");
   setStatus(statusText);
@@ -649,7 +580,12 @@ function onWorkerMessage(event) {
     const matchesActive = activeSessionId !== null && msg.sessionId === activeSessionId;
     const matchesStopping = pendingStop && !pendingStop.cleared && msg.sessionId === pendingStop.sessionId;
     if (!matchesActive && !matchesStopping) return;
-    handleWorkerEvents(msg.sessionId, msg.channel, msg.ev || [], matchesActive);
+    try {
+      handleWorkerEvents(msg.sessionId, msg.channel, msg.ev || [], matchesActive);
+    } catch (err) {
+      console.error("[TinyASR] transcript processing failed:", err);
+      setStatus(`Transcript processing failed: ${err.message || err}`);
+    }
   } else if (msg.type === "stopped") {
     if (!pendingStop || msg.sessionId !== pendingStop.sessionId) return;
     const { statusText } = pendingStop;
@@ -688,7 +624,6 @@ function onWorkerMessage(event) {
       if (isBooting) {
         isBooting = false;
         setProgress(null);
-        syncClearCacheBtn();
       }
       setBadge("idle", "Error");
       setStatus(`ASR error: ${msg.text}`);
@@ -709,7 +644,6 @@ async function ensureModelLoaded(model) {
   const buf = await fetchCachedModel(model.file, model.mb, setProgress);
   if (!workerReady) throw new Error("ASR worker stopped while loading the model.");
   cachedFiles.add(model.file);
-  populateModels();
 
   setProgress(null);
   setStatus(`Initializing ${model.name} in WASM…`);
@@ -725,18 +659,15 @@ async function ensureModelLoaded(model) {
 async function startTranscription() {
   if (!workerReady || isRecording || isStarting || pendingStop) return;
 
-  const model = MODELS[Number(ui.modelSelect.value)] || MODELS[0];
-  const lang = ui.langSelect.value;
-  const includeMic = ui.micToggle.checked;
+  const model = currentModel();
+  const lang = view.lang;
+  const includeMic = view.mic;
 
   isStarting = true;
   startupAbortedReason = null;
-  ui.toggleBtn.disabled = true;
-  ui.modelSelect.disabled = true;
-  ui.langSelect.disabled = true;
-  ui.micToggle.disabled = true;
-  ui.lowCpuToggle.disabled = true;
-  syncClearCacheBtn();
+  view.toggle = { stop: false, disabled: true };
+  view.settingsDisabled = true;
+  touch();
 
   let tabStream = null;
   let playback = null;
@@ -799,7 +730,7 @@ async function startTranscription() {
     const isMeet = (tab.url || "").startsWith("https://meet.google.com/");
     const meetingKey = meetingKeyForUrl(tab.url || "");
     if (tab.id !== lastCapturedTabId || meetingKey !== lastCapturedMeetingKey || entries.length === 0) {
-      speakerTimeline.reset();
+      wasm.resetTimeline();
     }
     capturedIsMeet = isMeet;
     lastCapturedTabId = tab.id;
@@ -813,15 +744,13 @@ async function startTranscription() {
       file: model.file,
       lang,
       channels,
-      lowCpu: ui.lowCpuToggle.checked,
+      lowCpu: view.lowCpu,
       preserveRemoteTimestamps: isMeet,
     });
 
     isRecording = true;
     if (isMeet) sendMeetHookMessage(tab.id, "MEET_HOOK_START");
-    ui.toggleBtn.textContent = "Stop";
-    ui.toggleBtn.classList.add("stop");
-    ui.toggleBtn.disabled = false;
+    view.toggle = { stop: true, disabled: false };
     setBadge("live", "Live");
     setTargetTabDisplay(tab, true);
 
@@ -855,7 +784,7 @@ async function startTranscription() {
   } finally {
     startupAbortedReason = null;
     isStarting = false;
-    syncClearCacheBtn();
+    touch();
   }
 }
 
@@ -873,115 +802,36 @@ function stopTranscription(statusText = "Stopped.") {
     pipeline = null;
   }
   clearPartials();
-  syncTranscriptChrome();
   flushTranscriptSave();
 
-  ui.toggleBtn.disabled = true;
-  syncClearCacheBtn();
+  view.toggle = { stop: true, disabled: true };
   setBadge("busy", "Stopping");
   setStatus("Finishing transcript…");
   refreshTargetTab();
   worker.postMessage({ type: "stop", sessionId });
 }
 
-function buildMarkdownParts() {
+function markdownText() {
   const headerDate = startedAt ? new Date(startedAt) : new Date();
   const label = Number.isNaN(headerDate.getTime())
     ? new Date().toLocaleString()
     : headerDate.toLocaleString();
-  const parts = [`# Transcript (${label})\n\n`];
-  for (const e of entries) {
-    parts.push(`- **[${e.time}] ${entrySpeakerLabel(e)}:** ${e.text}\n`);
-  }
-  return parts;
+  return wasm.transcriptMarkdown(label);
 }
 
-function buildMarkdownText() {
-  return buildMarkdownParts().join("");
-}
-
-async function boot() {
-  isBooting = true;
-  ui.micToggle.disabled = true;
-  ui.lowCpuToggle.disabled = true;
-  syncClearCacheBtn();
+async function copyMarkdown() {
+  if (!entries.length) return;
   try {
-    try {
-      const win = await chrome.windows.getCurrent();
-      panelWindowId = typeof win?.id === "number" ? win.id : null;
-    } catch {
-      panelWindowId = null;
-    }
-    refreshTargetTab();
-    setBadge("busy", "Loading");
-    setStatus("Loading TinyASR WASM and VAD…");
-    const [files, preferences, wasmModule, vad, para] = await Promise.all([
-      listCachedModels(),
-      chrome.storage.local.get(["modelFile", "lang", "includeMic", "lowCpu"]),
-      compileWasmModule(),
-      fetchCachedModel(SUPPORT_FILES.vad.file, SUPPORT_FILES.vad.mb, (got, total) => {
-        if (isBooting) setProgress(got, total);
-      }),
-      fetchCachedModel(SUPPORT_FILES.para.file, SUPPORT_FILES.para.mb).catch(() => null),
-      loadTranscript().then(restoreTranscript),
-    ]);
-
-    cachedFiles = files;
-    cachedFiles.add(SUPPORT_FILES.vad.file);
-    if (para) cachedFiles.add(SUPPORT_FILES.para.file);
-    populateModels();
-    applyPreferences(preferences);
-
-    worker = new Worker(chrome.runtime.getURL("asr-worker.js"));
-    worker.onmessage = onWorkerMessage;
-    worker.onerror = (err) => {
-      const message = err && err.message ? err.message : "unknown error";
-      workerReady = false;
-      isBooting = false;
-      loadedModelFile = null;
-      setProgress(null);
-      rejectAllPendingLoads(new Error(`Worker error: ${message}`));
-      flushTranscriptSave();
-      haltRecordingOnError(`Worker error: ${message}`);
-      syncClearCacheBtn();
-    };
-
-    worker.postMessage({ type: "init", wasmModule, vad, para }, para ? [vad, para] : [vad]);
-  } catch (err) {
-    isBooting = false;
-    setBadge("idle", "Error");
-    setStatus(`Boot failed: ${err.message}`);
-    setProgress(null);
-    syncClearCacheBtn();
-  }
-}
-
-ui.modelSelect.addEventListener("change", () => {
-  populateLangs();
-  savePreferences();
-});
-
-ui.langSelect.addEventListener("change", savePreferences);
-ui.micToggle.addEventListener("change", savePreferences);
-ui.lowCpuToggle.addEventListener("change", savePreferences);
-
-ui.toggleBtn.addEventListener("click", () => {
-  if (isRecording) stopTranscription();
-  else startTranscription();
-});
-
-ui.copyBtn.addEventListener("click", async () => {
-  try {
-    await navigator.clipboard.writeText(buildMarkdownText());
+    await navigator.clipboard.writeText(markdownText());
     setStatus("Copied transcript to clipboard.");
   } catch (err) {
     setStatus(`Clipboard copy failed: ${err.message || err}`);
   }
-});
+}
 
-ui.exportBtn.addEventListener("click", () => {
-  const parts = buildMarkdownParts();
-  const blob = new Blob(parts, { type: "text/markdown;charset=utf-8" });
+function exportMarkdown() {
+  if (!entries.length) return;
+  const blob = new Blob([markdownText()], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   const stamp = new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-");
@@ -989,47 +839,186 @@ ui.exportBtn.addEventListener("click", () => {
   a.download = `transcript-${stamp}.md`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
+}
 
-ui.clearBtn.addEventListener("click", () => {
+function clearAllTranscript() {
+  if (!entries.length && !hasAnyPartial()) return;
   entries = [];
+  entriesStale = true;
   startedAt = null;
+  try {
+    wasm.resetTranscript(nextEntryId);
+  } catch (err) {
+    console.error("[TinyASR] transcript cache reset failed:", err);
+  }
   if (pendingStop) pendingStop.cleared = true;
-  speakerTimeline.reset();
+  wasm.resetTimeline();
   lastCapturedTabId = null;
   lastCapturedMeetingKey = null;
   dirtyEntryIds.clear();
   deletedEntryIds.clear();
   clearPending = true;
-  entryNodes.clear();
-  ui.entriesList.replaceChildren();
   clearPartials();
-  syncTranscriptChrome();
   flushTranscriptSave();
-});
+}
 
-ui.clearCacheBtn.addEventListener("click", async () => {
-  if (ui.clearCacheBtn.disabled) return;
+async function clearCache() {
+  if (clearCacheDisabled()) return;
   isClearingCache = true;
-  syncClearCacheBtn();
+  touch();
   try {
     await clearModelCache();
     cachedFiles = new Set();
     loadedModelFile = null;
     if (worker) worker.postMessage({ type: "unloadAll" });
-    populateModels();
     setStatus("Model cache cleared. Models will re-download on next use.");
   } catch (err) {
     setStatus(`Failed to clear cache: ${err.message || err}`);
   } finally {
     isClearingCache = false;
-    syncClearCacheBtn();
+    touch();
   }
-});
+}
 
-ui.transcript.addEventListener("scroll", () => {
-  const el = ui.transcript;
-  autoScroll = el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
+function changeSetting(apply) {
+  if (view.settingsDisabled) return;
+  apply();
+  touch();
+  savePreferences();
+}
+
+const commands = {
+  select_model: (value) =>
+    changeSetting(() => {
+      if (!catalog.models[Number(value)]) return;
+      view.modelIndex = Number(value);
+      selectLang(view.lang);
+    }),
+  select_lang: (value) => changeSetting(() => selectLang(value)),
+  toggle_mic: (value) =>
+    changeSetting(() => {
+      view.mic = typeof value === "boolean" ? value : !view.mic;
+    }),
+  toggle_low_cpu: (value) =>
+    changeSetting(() => {
+      view.lowCpu = typeof value === "boolean" ? value : !view.lowCpu;
+    }),
+  toggle_recording: () => {
+    if (view.toggle.disabled) return;
+    if (isRecording) stopTranscription();
+    else startTranscription();
+  },
+  copy_markdown: copyMarkdown,
+  export_markdown: exportMarkdown,
+  clear_transcript: clearAllTranscript,
+  clear_cache: clearCache,
+};
+
+async function runCommand(json) {
+  try {
+    const { type, value } = JSON.parse(json);
+    if (Object.hasOwn(commands, type)) await commands[type](value);
+  } catch (err) {
+    console.error("[TinyASR] command failed:", json, err);
+    setStatus(`Command failed: ${err.message || err}`);
+  }
+}
+
+Storage.prototype.setItem = function setItem(key, value) {
+  if (this === localStorage && key === CMD_KEY) {
+    queueMicrotask(() => runCommand(value));
+    return;
+  }
+  originalSetItem.call(this, key, value);
+};
+
+function bootFailed(err) {
+  console.error("[TinyASR] boot failed:", err);
+  isBooting = false;
+  setBadge("idle", "Error");
+  setStatus(`Boot failed: ${err.message || err}`);
+  setProgress(null);
+}
+
+async function loadLocalState() {
+  try {
+    const win = await chrome.windows.getCurrent();
+    panelWindowId = typeof win?.id === "number" ? win.id : null;
+  } catch {
+    panelWindowId = null;
+  }
+  refreshTargetTab();
+  wasm = await createWasmClient(undefined, () => ({ entries, nextId: nextEntryId }));
+  catalog = wasm.getCatalog();
+  const [files, preferences] = await Promise.all([
+    listCachedModels(),
+    chrome.storage.local.get(["modelFile", "lang", "includeMic", "lowCpu"]),
+    loadTranscript(wasm.normalizeLegacyEntries).then(restoreTranscript),
+  ]);
+  cachedFiles = files;
+  applyPreferences(preferences);
+}
+
+async function startAsrWorker() {
+  const { vad: vadFile, para: paraFile } = catalog.supportFiles;
+  const [wasmModule, vad, para] = await Promise.all([
+    compileWasmModule(),
+    fetchCachedModel(vadFile.file, vadFile.mb, (got, total) => {
+      if (isBooting) setProgress(got, total);
+    }),
+    fetchCachedModel(paraFile.file, paraFile.mb).catch(() => null),
+  ]);
+
+  worker = new Worker(chrome.runtime.getURL("asr-worker.js"));
+  worker.onmessage = onWorkerMessage;
+  worker.onerror = (err) => {
+    const message = err && err.message ? err.message : "unknown error";
+    workerReady = false;
+    isBooting = false;
+    loadedModelFile = null;
+    setProgress(null);
+    rejectAllPendingLoads(new Error(`Worker error: ${message}`));
+    flushTranscriptSave();
+    haltRecordingOnError(`Worker error: ${message}`);
+  };
+
+  worker.postMessage({ type: "init", wasmModule, vad, para }, para ? [vad, para] : [vad]);
+}
+
+// The UI mounts after the first state write, including when boot fails.
+async function boot() {
+  // The single-key state of an earlier version would hold quota forever.
+  localStorage.removeItem("meet_tinyasr:state");
+  setBadge("busy", "Loading");
+  setStatus("Loading TinyASR WASM and VAD…");
+  let loaded = false;
+  try {
+    await loadLocalState();
+    loaded = true;
+  } catch (err) {
+    bootFailed(err);
+  }
+  writeState();
+  const ui = import("./blood-boot-prod.min.js").catch((err) => {
+    console.error("[TinyASR] UI failed to load:", err);
+  });
+  if (loaded) await startAsrWorker().catch(bootFailed);
+  await ui;
+}
+
+document.addEventListener(
+  "scroll",
+  ({ target }) => {
+    if (target.id !== "transcript") return;
+    autoScroll = target.scrollTop + target.clientHeight >= target.scrollHeight - 40;
+  },
+  true
+);
+
+new MutationObserver(scrollToBottomIfNeeded).observe(document.body, {
+  childList: true,
+  characterData: true,
+  subtree: true,
 });
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
@@ -1075,7 +1064,7 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || msg.type !== "MEET_SPEAKER") return;
   if (capturedTabId === null || sender?.tab?.id !== capturedTabId) return;
   if (!isRecording || !capturedIsMeet) return;
-  speakerTimeline.recordSpeaker(msg.csrcId, msg.audioLevel, msg.ts);
+  wasm.recordSpeaker(msg.csrcId, msg.audioLevel, msg.ts);
 });
 
 window.addEventListener("pagehide", () => {

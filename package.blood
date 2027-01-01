@@ -1,0 +1,18 @@
+Package {
+    name: "meet_tinyasr"
+    entry: "meet_tinyasr.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call", "mt_*"] }
+    deps: [
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                rev: "6584f92cfdea503d8c436a8d6c6c21040738aab4"
+                path: "pkg/web"
+            }
+            caps: []
+        }
+    ]
+}

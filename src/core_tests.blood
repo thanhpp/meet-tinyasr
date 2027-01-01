@@ -1,0 +1,267 @@
+namespace meet_tinyasr
+
+const T: f64 = 1800000000000.0
+
+priv fn spoken(text: str, start: f64, end: f64) -> Word {
+    Word { text: text.clone(), start: .Some(start), end: .Some(end), join: false }
+}
+
+priv fn paragraph() -> Word { Word { text: "\n\n", start: .None, end: .None, join: false } }
+
+priv fn hear(mut t: Timeline, csrc: f64, offset_ms: f64) { t.record_speaker(.Some(csrc), 0.5, T + offset_ms) }
+
+priv fn transcript(t: Timeline, words: [Word]) -> str {
+    let out = ""
+    for segment in t.attribute_words(words, .Some(T)) {
+        out.push("[${segment.speaker_index ?? 99}]${segment.text}")
+    }
+    out
+}
+
+priv fn call(op: u32, input: str) -> str {
+    let out: Vec<u8> = Vec.filled(8192, 0u8)
+    let len = serve(op, std.bytes.of_str(input), mut out.items.slice_mut(0, out.len()))
+    std.text.from_utf8_lossy(out.view_of()[0..len])
+}
+
+test "ignored CSRC and quiet levels" {
+    let t = Timeline.new()
+    hear(mut t, 42.0, 0.0)
+    assert t.current_speaker(T).speaker_index == 0
+    hear(mut t, 7.0, 10.0)
+    t.record_speaker(.Some(42.0), 0.0, T + 20.0)
+    assert t.current_speaker(T + 20.0).speaker_label == "Speaker 1"
+    t.record_speaker(.Some(7.0), 0.01, T + 30.0)
+    assert t.current_speaker(T + 30.0).speaker_label == "Others"
+}
+
+test "active speaker is held for 1200 ms" {
+    let t = Timeline.new()
+    hear(mut t, 5.0, 0.0)
+    assert t.current_speaker(T + 1200.0).speaker_index == 1
+    assert t.current_speaker(T + 1200.5).speaker_index == 0
+}
+
+test "600 ms gap merges and a larger gap splits" {
+    let t = Timeline.new()
+    hear(mut t, 1.0, 0.0)
+    hear(mut t, 1.0, 600.0)
+    hear(mut t, 1.0, 1201.0)
+    assert transcript(t, [spoken("merged", 0.3, 0.31)]) == "[1]merged"
+    assert transcript(t, [spoken("split", 0.86, 0.94)]) == "[0]split"
+}
+
+test "late events are inserted in time order" {
+    let t = Timeline.new()
+    hear(mut t, 1.0, 5000.0)
+    hear(mut t, 2.0, 0.0)
+    assert transcript(t, [spoken("early", 0.0, 0.1), spoken("late", 5.0, 5.1)]) == "[2]early[1]late"
+}
+
+test "cumulative overlap wins and a tie keeps the earlier speaker" {
+    let t = Timeline.new()
+    hear(mut t, 1.0, 0.0)
+    hear(mut t, 1.0, 300.0)
+    hear(mut t, 2.0, 350.0)
+    hear(mut t, 2.0, 850.0)
+    hear(mut t, 1.0, 1000.0)
+    hear(mut t, 1.0, 1300.0)
+    assert transcript(t, [spoken("sum", 0.0, 1.3)]) == "[1]sum"
+    assert transcript(t, [spoken("tie", 0.0, 0.65)]) == "[1]tie"
+}
+
+test "tolerance applies only without an exact match" {
+    let t = Timeline.new()
+    hear(mut t, 1.0, 1000.0)
+    assert transcript(t, [spoken("touch", 0.8, 1.0)]) == "[1]touch"
+    hear(mut t, 2.0, 1100.0)
+    hear(mut t, 2.0, 1200.0)
+    assert transcript(t, [spoken("exact", 0.8, 1.0)]) == "[1]exact"
+    assert transcript(t, [spoken("near", 1.44, 1.5)]) == "[2]near"
+    assert transcript(t, [spoken("far", 1.46, 1.5)]) == "[0]far"
+}
+
+test "a missing or backwards end lasts 200 ms" {
+    let t = Timeline.new()
+    hear(mut t, 1.0, 600.0)
+    let open = Word { text: "open", start: .Some(0.151), end: .None, join: false }
+    assert transcript(t, [open]) == "[1]open"
+    assert transcript(t, [spoken("back", 0.149, 0.1)]) == "[0]back"
+}
+
+test "single word glitch is smoothed using the original runs" {
+    let t = Timeline.new()
+    for i in 0..5 { hear(mut t, (i % 2).to_f64(), i.to_f64() * 1000.0) }
+    let words = [
+        spoken("a", 0.0, 0.1), spoken("b", 1.0, 1.1), spoken("c", 2.0, 2.1),
+        spoken("d", 3.0, 3.1), spoken("e", 4.0, 4.1),
+    ]
+    assert transcript(t, words) == "[1]a b[2]c[1]d e"
+}
+
+test "newline and join tokens stay with the current speaker" {
+    let t = Timeline.new()
+    hear(mut t, 1.0, 0.0)
+    let comma = Word { text: ",", start: .Some(0.0), end: .Some(0.1), join: true }
+    assert transcript(t, [paragraph(), spoken("Привіт", 0.0, 0.1), comma, paragraph(), spoken("світ", 0.0, 0.1)])
+        == "[1]Привіт,\n\nсвіт"
+    assert format_words([paragraph(), spoken("\u{00a0}a\u{3000}", 0.0, 0.1), paragraph()]) == "a"
+}
+
+test "the oldest interval is dropped above 20000" {
+    let t = Timeline.new()
+    for i in 0..20001 { hear(mut t, (i % 2).to_f64(), i.to_f64() * 1000.0) }
+    assert transcript(t, [spoken("first", 0.0, 0.1)]) == "[0]first"
+    assert transcript(t, [spoken("second", 1.0, 1.1)]) == "[2]second"
+}
+
+test "replacement keeps ids and times and leaves other entries" {
+    let entries: Vec<Entry> = [
+        Entry { id: 1, session_id: 2, channel: "remote", speaker_label: .None, speaker_index: .None, time: "t1", text: "a" },
+        Entry { id: 2, session_id: 2, channel: "mic", speaker_label: .None, speaker_index: .None, time: "t2", text: "b" },
+        Entry { id: 3, session_id: 2, channel: "remote", speaker_label: .None, speaker_index: .None, time: "t3", text: "c" },
+    ]
+    let request = ReplaceRequest { session_id: 2, channel: "remote", next_id: 4, time: "now" }
+    let shrunk = replace_channel_segments(entries, [Segment { speaker_label: .Some("S"), speaker_index: .Some(1), text: "new" }], request)
+    assert shrunk.upsert_ids == [1]
+    assert shrunk.delete_ids == [3]
+    assert shrunk.entries[0].time == "t1" && shrunk.entries[0].text == "new" && shrunk.entries[1].text == "b"
+
+    let extra = Segment { speaker_label: .None, speaker_index: .None, text: "z" }
+    let again = ReplaceRequest { session_id: 9, channel: "mic", next_id: 4, time: "now" }
+    let grown = replace_channel_segments(move shrunk.entries, [extra], again)
+    assert grown.upsert_ids == [4] && grown.next_id == 5
+    assert build_markdown("d", grown.entries) == "# Transcript (d)\n\n- **[t1] S:** new\n- **[t2] You:** b\n- **[now] You:** z\n"
+}
+
+test "legacy entries are filtered and ids repaired" {
+    let reply = call(8, r#"{"raw":[null,{"id":3,"channel":"remote","text":"a"},{"id":3,"sessionId":2.5,"channel":"mic","time":5,"text":"b"},{"id":1.5,"channel":"mic","text":"c"},{"id":9,"channel":"tab","text":"x"}]}"#)
+    assert reply == r#"{"entries":[{"id":3,"sessionId":0,"channel":"remote","time":"","text":"a"},{"id":4,"sessionId":0,"channel":"mic","time":"","text":"b"},{"id":5,"sessionId":0,"channel":"mic","time":"","text":"c"}]}"#
+}
+
+test "catalog lists English only in the Russian model" {
+    let with_english = models().filter { m => m.langs.contains("en") }
+    assert with_english.len() == 1 && with_english[0].file == "en-ru-uk.tzf"
+    assert lang_label("en") == "English" && lang_label("xx") == "xx"
+    for m in models() {
+        for code in m.langs { assert lang_labels().contains(code.clone()) }
+    }
+}
+
+test "mt_call rejects bad requests and reports the required length" {
+    assert call(9, "{") == "" && call(99, "{}") == "" && call(5, "[]") == ""
+    let bad: Vec<u8> = [0xFF]
+    let out: Vec<u8> = Vec.filled(4, 0u8)
+    assert mt_call(5, bad, mut out.items.slice_mut(0, 4)) == 0
+    assert mt_call(5, b"{\"words\":[{\"text\":\"hello\"}]}", mut out.items.slice_mut(0, 4)) == 16
+    assert out == [0u8, 0, 0, 0]
+}
+
+test "a timeline op that does not fit changes nothing" {
+    let reset = call(1, "{}")
+    let handle = reset[11..31].clone()
+    let event = "{\"handle\":\"$handle\",\"csrcId\":7,\"audioLevel\":0.5,\"ts\":100}"
+    let current = "{\"handle\":\"$handle\",\"nowMs\":100}"
+    let out: Vec<u8> = Vec.filled(1, 0u8)
+    assert mt_call(2, std.bytes.of_str(event), mut out.items.slice_mut(0, 1)) == 11
+    assert call(3, current) == r#"{"speakerLabel":"Others","speakerIndex":0}"#
+    assert call(2, event) == r#"{"ok":true}"#
+    assert mt_call(1, std.bytes.of_str("{\"handle\":\"$handle\"}"), mut out.items.slice_mut(0, 1)) == 33
+    assert call(3, current) == r#"{"speakerLabel":"Speaker 1","speakerIndex":1}"#
+    assert call(1, "{\"handle\":\"$handle\"}") == reset
+    assert call(3, current) == r#"{"speakerLabel":"Others","speakerIndex":0}"#
+    assert call(3, "{\"handle\":\"1\",\"nowMs\":0}") == ""
+}
+
+priv fn word_bytes(mut out: Vec<u8>, text: str) {
+    out.push(0u8)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+priv fn text_bytes(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+priv fn markdown_of(handle: u64) -> str {
+    std.hot.try_with_box(handle) { (t: Transcript) -> str => build_markdown("d", t.entries) } ?? "no transcript"
+}
+
+test "point intervals touch both window ends and equal timestamps keep arrival order" {
+    let t = Timeline.new()
+    hear(mut t, 1.0, 1000.0)
+    hear(mut t, 2.0, 1000.0)
+    assert transcript(t, [spoken("start", 1.0, 1.5)]) == "[1]start"
+    assert transcript(t, [spoken("end", 0.5, 1.0)]) == "[1]end"
+    assert transcript(t, [spoken("before", 0.6, 0.75)]) == "[1]before"
+    assert transcript(t, [spoken("outside", 1.251, 1.3)]) == "[0]outside"
+}
+
+test "a long interval is found behind later short ones" {
+    let t = Timeline.new()
+    for i in 0..11 { hear(mut t, 1.0, i.to_f64() * 500.0) }
+    for i in 0..20 { hear(mut t, 2.0 + (i % 2).to_f64(), 100.0 + i.to_f64() * 10.0) }
+    assert transcript(t, [spoken("late", 4.0, 4.1)]) == "[1]late"
+}
+
+test "an evicted long interval is not attributed" {
+    let t = Timeline.new()
+    for i in 0..21 { hear(mut t, 1.0, i.to_f64() * 500.0) }
+    hear(mut t, 2.0, 2000.0)
+    for i in 0..19999 { hear(mut t, (2 + i % 2).to_f64(), 20000.0 + i.to_f64() * 1000.0) }
+    assert transcript(t, [spoken("gone", 5.0, 5.1)]) == "[0]gone"
+    assert transcript(t, [spoken("kept", 2.0, 2.1)]) == "[2]kept"
+    for i in 0..9000 { hear(mut t, (2 + i % 2).to_f64(), 30000000.0 + i.to_f64() * 1000.0) }
+    assert transcript(t, [spoken("compacted", 30000.0, 30000.1)]) == "[2]compacted"
+}
+
+test "a null CSRC clears the speaker and CSRC 0 is a speaker" {
+    let handle = mt_timeline_reset(0)
+    assert mt_record_speaker(handle, 1, 0.0, 0.5, T) == 1
+    assert mt_current_speaker(handle, T) == 1
+    assert mt_record_speaker(handle, 1, std.f64.from_bits(0x7FF8000000000000), 0.0, T) == 1
+    assert mt_current_speaker(handle, T) == 1
+    assert mt_record_speaker(handle, 0, 0.0, 0.5, T) == 1
+    assert mt_current_speaker(handle, T) == 0
+    assert mt_record_speaker(0, 1, 1.0, 0.5, T) == 0
+    assert mt_timeline_reset(handle) == handle
+}
+
+test "binary replies report len + 1 and leave a short buffer unwritten" {
+    let out: Vec<u8> = Vec.filled(4, 0u8)
+    let none: Vec<u8> = []
+    none.push_u32_le(0)
+    assert mt_format_words_bin(none, mut out.items.slice_mut(0, 4)) == 1
+    let one: Vec<u8> = []
+    one.push_u32_le(1)
+    word_bytes(mut one, "Привіт")
+    assert mt_format_words_bin(one, mut out.items.slice_mut(0, 4)) == 13
+    assert out == [0u8, 0, 0, 0]
+    assert mt_format_words_bin(b"x", mut out.items.slice_mut(0, 4)) == 0
+}
+
+test "a replacement that does not fit changes nothing" {
+    let handle = mt_transcript_reset(0, 7)
+    let request: Vec<u8> = []
+    request.push_u64_le(std.f64.to_bits(1.0))
+    text_bytes(mut request, "mic")
+    text_bytes(mut request, "now")
+    request.push_u32_le(1)
+    request.push(0u8)
+    request.push_u32_le(0)
+    text_bytes(mut request, "")
+    text_bytes(mut request, "hi")
+    let out: Vec<u8> = Vec.filled(256, 0u8)
+    let needed = mt_transcript_replace_bin(handle, request, mut out.items.slice_mut(0, 1))
+    assert needed > 2
+    assert markdown_of(handle) == "# Transcript (d)\n\n"
+    assert mt_transcript_replace_bin(handle, request, mut out.items.slice_mut(0, 256)) == needed
+    let reply = std.bytes.Reader.new(out.view_of())
+    assert std.f64.from_bits(reply.u64_le() ?? 0) == 8.0
+    assert markdown_of(handle) == "# Transcript (d)\n\n- **[now] You:** hi\n"
+    assert mt_transcript_reset(handle, 8) == handle
+    assert markdown_of(handle) == "# Transcript (d)\n\n"
+}

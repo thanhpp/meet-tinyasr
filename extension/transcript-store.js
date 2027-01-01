@@ -71,7 +71,7 @@ function legacyEntries(raw) {
   });
 }
 
-export async function loadTranscript() {
+export async function loadTranscript(normalizeLegacy = legacyEntries) {
   const [rows, start] = await transaction("readonly", (entries, meta) => [
     entries.getAll(),
     meta.get("startedAt"),
@@ -81,7 +81,7 @@ export async function loadTranscript() {
 
   const saved = await chrome.storage.local.get(LEGACY_KEYS);
   if (!LEGACY_KEYS.some((key) => key in saved)) return current;
-  const entries = legacyEntries(saved.transcriptEntries);
+  const entries = normalizeLegacy(saved.transcriptEntries);
   const startedAt = typeof saved.transcriptStartedAt === "string" && saved.transcriptStartedAt
     ? saved.transcriptStartedAt
     : current.startedAt;

@@ -1,0 +1,319 @@
+namespace meet_tinyasr
+
+const META_KEY: str = "meet_tinyasr:meta"
+const ENTRIES_KEY: str = "meet_tinyasr:entries"
+const REV_KEY: str = "meet_tinyasr:rev"
+const CMD_KEY: str = "meet_tinyasr:cmd"
+const POLL_MS: i64 = 150
+
+@derive(std.Json, web.Wire)
+struct BadgeView { kind: str, label: str }
+
+@derive(std.Json, web.Wire)
+struct ProgressView { visible: bool, value: f64, max: f64, text: str }
+
+@derive(std.Json, web.Wire)
+struct OptionView { value: str, label: str }
+
+@derive(std.Json, web.Wire)
+struct ToggleView { label: str, stop: bool, disabled: bool }
+
+@derive(std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+struct DisabledView { settings: bool, copy: bool, export_md: bool, clear: bool, clear_cache: bool }
+
+@derive(std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+struct EntryView { id: i64, speaker: str, speaker_class: str, time: str, text: str }
+
+@derive(std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+struct PartialView { visible: bool, speaker: str, speaker_class: str, open: str, tail: str }
+
+@derive(std.Json, web.Wire)
+struct PartialsView { remote: PartialView, mic: PartialView }
+
+/// Everything but the committed entries, so a partial caption stays small.
+@derive(std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+struct Meta {
+    meta_rev: u64
+    badge: BadgeView
+    status: str
+    target_tab: str
+    progress: ProgressView
+    models: Vec<OptionView>
+    model: str
+    langs: Vec<OptionView>
+    lang: str
+    mic: bool
+    low_cpu: bool
+    toggle: ToggleView
+    disabled: DisabledView
+    empty_visible: bool
+    partials: PartialsView
+}
+
+@derive(std.Json, web.Wire)
+@std.Json(rename_all: "camelCase")
+struct Committed {
+    entries_rev: u64
+    entries: Vec<EntryView>
+}
+
+@derive(web.Wire)
+struct Panel { meta: Meta, committed: Committed }
+
+priv enum PanelMsg {
+    Tick
+    RevLoaded(Option<str>)
+    MetaLoaded(Option<str>)
+    EntriesLoaded(Option<str>)
+    Send(str)
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch(panel_app(), op, h, arg, input, mut out)
+}
+
+priv fn panel_app() -> web.App<Panel, PanelMsg, ()> {
+    web.App.from("meet_tinyasr", boot_panel, draw_panel, update_panel)
+        .on_mount(mount_panel)
+        .listen(listen_panel)
+}
+
+priv fn boot_panel(move _props: ()) -> Panel {
+    let hidden = PartialView { visible: false, speaker: "", speaker_class: "speaker", open: "", tail: "" }
+    let meta = Meta {
+        meta_rev: 0,
+        badge: BadgeView { kind: "idle", label: "Idle" },
+        status: "Initializing TinyASR WASM…",
+        target_tab: "",
+        progress: ProgressView { visible: false, value: 0.0, max: 1.0, text: "" },
+        models: [],
+        model: "0",
+        langs: [],
+        lang: "",
+        mic: true,
+        low_cpu: true,
+        toggle: ToggleView { label: "Start", stop: false, disabled: true },
+        disabled: DisabledView { settings: true, copy: true, export_md: true, clear: true, clear_cache: true },
+        empty_visible: true,
+        partials: PartialsView { remote: hidden.clone(), mic: move hidden },
+    }
+    Panel { meta, committed: Committed { entries_rev: 0, entries: [] } }
+}
+
+priv fn mount_panel(mut _s: Panel, _env: web.Env, mut cmds: web.Cmds<PanelMsg>) {
+    cmds.storage_get(ENTRIES_KEY)
+    cmds.storage_get(META_KEY)
+}
+
+priv fn listen_panel(_s: Panel, mut sub: web.Subs<PanelMsg>) {
+    sub.every("poll", std.time.millis(POLL_MS), .Tick)
+    sub.storage(REV_KEY) { move value => .RevLoaded(move value) }
+    sub.storage(META_KEY) { move value => .MetaLoaded(move value) }
+    sub.storage(ENTRIES_KEY) { move value => .EntriesLoaded(move value) }
+}
+
+priv fn update_panel(mut s: Panel, move msg: PanelMsg, mut cmds: web.Cmds<PanelMsg>) {
+    match move msg {
+        .Tick => {
+            cmds.storage_get(REV_KEY)
+            cmds.skip_draw()
+        },
+        .RevLoaded(value) => {
+            read_changed(s, move value, mut cmds)
+            cmds.skip_draw()
+        },
+        .MetaLoaded(body) => {
+            if decode_meta(move body) is .Some(next) && next.meta_rev != s.meta.meta_rev {
+                s.meta = move next
+            } else {
+                cmds.skip_draw()
+            }
+        },
+        .EntriesLoaded(body) => {
+            if decode_committed(move body) is .Some(next) && next.entries_rev != s.committed.entries_rev {
+                s.committed = move next
+            } else {
+                cmds.skip_draw()
+            }
+        },
+        .Send(command) => {
+            cmds.storage_set(CMD_KEY, command)
+            cmds.storage_get(REV_KEY)
+            cmds.skip_draw()
+        },
+    }
+}
+
+/// `value` is `"<metaRev>:<entriesRev>"`. Entries are read first, so a commit
+/// never clears its partial before the entry shows.
+priv fn read_changed(s: Panel, move value: Option<str>, mut cmds: web.Cmds<PanelMsg>) {
+    let .Some(text) = value else { return }
+    let parts = text.split(":")
+    if parts.len() != 2 { return }
+    if is_new_rev(s.committed.entries_rev, parts[1]) { cmds.storage_get(ENTRIES_KEY) }
+    if is_new_rev(s.meta.meta_rev, parts[0]) { cmds.storage_get(META_KEY) }
+}
+
+priv fn is_new_rev(last: u64, text: str) -> bool {
+    let rev: Option<u64> = try std.num.parse_u64(text)
+    if rev is .Some(n) { n != last } else { false }
+}
+
+priv fn decode_meta(move body: Option<str>) -> Option<Meta> {
+    let .Some(json) = body else { return .None }
+    let meta: Option<Meta> = try std.json.decode<Meta>(json)
+    meta
+}
+
+priv fn decode_committed(move body: Option<str>) -> Option<Committed> {
+    let .Some(json) = body else { return .None }
+    let committed: Option<Committed> = try std.json.decode<Committed>(json)
+    committed
+}
+
+priv fn command(kind: str) -> str { "{\"type\":\"$kind\"}" }
+
+priv fn command_with(kind: str, json_value: str) -> str { "{\"type\":\"$kind\",\"value\":$json_value}" }
+
+priv fn draw_panel(s: Panel, mut v: web.View<PanelMsg>) {
+    draw_header(s.meta, mut v)
+    draw_controls(s.meta, mut v)
+    draw_transcript(s, mut v)
+    draw_footer(s.meta.disabled, mut v)
+}
+
+priv fn draw_header(s: Meta, mut v: web.View<PanelMsg>) {
+    v.header(web.Attrs { class: "header" }) { v =>
+        v.div(web.Attrs { class: "title-row" }) { v =>
+            v.h1 { v => v.text("TinyASR") }
+            let badge_class = "badge ${s.badge.kind}"
+            v.span(web.Attrs { id: "badge", class: badge_class }) { v => v.text(s.badge.label) }
+        }
+        v.p(web.Attrs { id: "status", class: "status" }) { v => v.text(s.status) }
+        v.p(web.Attrs { id: "targetTab", class: "target-tab", title: s.target_tab, hidden: s.target_tab.is_empty() }) { v =>
+            v.text(s.target_tab)
+        }
+        v.div(web.Attrs { id: "progressWrap", class: "progress-wrap", hidden: !s.progress.visible }) { v =>
+            v.el("progress", web.Attrs { id: "progressBar" }) { v =>
+                v.attr("max", "${s.progress.max}")
+                v.attr("value", "${s.progress.value}")
+            }
+            v.span(web.Attrs { id: "progressText", class: "progress-text" }) { v => v.text(s.progress.text) }
+        }
+    }
+}
+
+priv fn draw_controls(s: Meta, mut v: web.View<PanelMsg>) {
+    let locked = s.disabled.settings
+    v.section(web.Attrs { class: "controls" }) { v =>
+        v.div(web.Attrs { class: "row" }) { v =>
+            v.label(web.Attrs { class: "field" }) { v =>
+                v.span { v => v.text("Model") }
+                v.select(web.Attrs { id: "modelSelect", disabled: locked }) { v =>
+                    v.on_change({ move value => .Send(command_with("select_model", std.json.encode(value))) })
+                    draw_options(s.models, s.model, mut v)
+                }
+            }
+            v.label(web.Attrs { class: "field field-lang" }) { v =>
+                v.span { v => v.text("Language") }
+                v.select(web.Attrs { id: "langSelect", disabled: locked }) { v =>
+                    v.on_change({ move value => .Send(command_with("select_lang", std.json.encode(value))) })
+                    draw_options(s.langs, s.lang, mut v)
+                }
+            }
+        }
+        v.div(web.Attrs { class: "row row-actions" }) { v =>
+            draw_checkbox("micToggle", "My mic", s.mic, locked, "toggle_mic", mut v)
+            draw_checkbox("lowCpuToggle", "Low CPU", s.low_cpu, locked, "toggle_low_cpu", mut v)
+            let toggle_class = if s.toggle.stop { "btn primary stop" } else { "btn primary" }
+            draw_button("toggleBtn", toggle_class, s.toggle.label, s.toggle.disabled, "toggle_recording", mut v)
+        }
+    }
+}
+
+priv fn draw_options(options: [OptionView], selected: str, mut v: web.View<PanelMsg>) {
+    v.each(options, { o => o.value.clone() }) { o, v =>
+        let label = if o.label.is_empty() { lang_label(o.value) } else { o.label.clone() }
+        v.option(o.value, label, o.value == selected)
+    }
+}
+
+/// The wrapping `fieldset` carries `disabled`, which `View.checkbox` cannot set.
+priv fn draw_checkbox(id: str, text: str, on: bool, disabled: bool, kind: str, mut v: web.View<PanelMsg>) {
+    v.el("fieldset", web.Attrs { class: "bare", disabled }) { v =>
+        v.label(web.Attrs { id, class: "checkbox" }) { v =>
+            v.checkbox(id, text, on) { checked => .Send(command_with(kind, "$checked")) }
+            v.span { v => v.text(text) }
+        }
+    }
+}
+
+priv fn draw_button(id: str, class: str, text: str, disabled: bool, kind: str, mut v: web.View<PanelMsg>) {
+    v.el("button", web.Attrs { key: id, id, class, disabled }) { v =>
+        v.attr("type", "button")
+        v.on_click(.Send(command(kind)))
+        v.text(text)
+    }
+}
+
+priv fn draw_transcript(s: Panel, mut v: web.View<PanelMsg>) {
+    v.main(web.Attrs { id: "transcript", class: "transcript" }) { v =>
+        v.div(web.Attrs { id: "emptyState", class: "empty", hidden: !s.meta.empty_visible }) { v =>
+            v.text("Open a tab with audio and click ")
+            v.strong { v => v.text("Start") }
+            v.text(" to transcribe locally with TinyASR.")
+        }
+        v.div(web.Attrs { id: "entriesList", class: "entries-list" }) { v =>
+            v.each(s.committed.entries, { e => "${e.id}" }) { e, v => draw_entry(e, mut v) }
+        }
+        draw_partial("partialRemote", s.meta.partials.remote, mut v)
+        draw_partial("partialMic", s.meta.partials.mic, mut v)
+    }
+}
+
+priv fn draw_entry(e: EntryView, mut v: web.View<PanelMsg>) {
+    let key = "entry-${e.id}"
+    v.div(web.Attrs { key, class: "entry" }) { v =>
+        v.div(web.Attrs { class: "entry-meta" }) { v =>
+            v.span(web.Attrs { class: e.speaker_class }) { v => v.text(e.speaker) }
+            v.span(web.Attrs { class: "time" }) { v => v.text(e.time) }
+        }
+        v.div(web.Attrs { class: "entry-text" }) { v => v.text(e.text) }
+    }
+}
+
+priv fn draw_partial(id: str, p: PartialView, mut v: web.View<PanelMsg>) {
+    v.div(web.Attrs { key: id, id, class: "entry partial", hidden: !p.visible }) { v =>
+        v.div(web.Attrs { class: "entry-meta" }) { v =>
+            v.span(web.Attrs { class: p.speaker_class }) { v => v.text(p.speaker) }
+        }
+        v.div(web.Attrs { class: "entry-text" }) { v =>
+            v.span(web.Attrs { class: "open" }) { v => v.text(p.open) }
+            v.span(web.Attrs { class: "tail" }) { v => v.text(p.tail) }
+        }
+    }
+}
+
+priv fn draw_footer(disabled: DisabledView, mut v: web.View<PanelMsg>) {
+    v.footer(web.Attrs { class: "footer" }) { v =>
+        draw_button("copyBtn", "btn secondary", "Copy", disabled.copy, "copy_markdown", mut v)
+        draw_button("exportBtn", "btn secondary", "Export .md", disabled.export_md, "export_markdown", mut v)
+        draw_button("clearBtn", "btn secondary", "Clear", disabled.clear, "clear_transcript", mut v)
+        v.el("button", web.Attrs {
+            key: "clearCacheBtn",
+            id: "clearCacheBtn",
+            class: "btn ghost",
+            title: "Remove cached Hugging Face models from IndexedDB",
+            disabled: disabled.clear_cache,
+        }) { v =>
+            v.attr("type", "button")
+            v.on_click(.Send(command("clear_cache")))
+            v.text("Clear Cache")
+        }
+    }
+}

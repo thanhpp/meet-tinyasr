@@ -1,0 +1,472 @@
+namespace meet_tinyasr
+
+const OP_TIMELINE_RESET: u32 = 1
+const OP_TIMELINE_RECORD_SPEAKER: u32 = 2
+const OP_TIMELINE_CURRENT_SPEAKER: u32 = 3
+const OP_TIMELINE_ATTRIBUTE_WORDS: u32 = 4
+const OP_FORMAT_WORDS: u32 = 5
+const OP_REPLACE_CHANNEL_SEGMENTS: u32 = 6
+const OP_BUILD_MARKDOWN: u32 = 7
+const OP_NORMALIZE_LEGACY_ENTRIES: u32 = 8
+const OP_GET_CATALOG: u32 = 9
+
+const HANDLE_DIGITS: u64 = 20
+
+const HAS_LABEL: u8 = 1
+const HAS_INDEX: u8 = 2
+const HAS_START: u8 = 1
+const HAS_END: u8 = 2
+const JOIN: u8 = 4
+const RECORDED: str = r#"{"ok":true}"#
+
+@derive(std.Json)
+struct HandleReply { handle: str }
+
+@derive(std.Json)
+struct TextReply { text: str }
+
+@derive(std.Json)
+struct EntriesReply { entries: Vec<Entry> }
+
+/// Returns the reply length, or 0 for a rejected request. A reply longer than
+/// `out` is not written, and the timeline is unchanged.
+@export("mt_call")
+pub fn mt_call(op: u32, input: [u8], mut out: [u8]) -> u64 { serve(op, input, mut out) }
+
+pub fn serve(op: u32, input: [u8], mut out: [u8]) -> u64 {
+    let .Some(reply) = reply_to(op, input, out.len()) else { return 0 }
+    let bytes = std.bytes.of_str(reply)
+    if bytes.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, bytes) }
+    bytes.len()
+}
+
+priv fn reply_to(op: u32, input: [u8], room: u64) -> Option<str> {
+    try {
+        std.bytes.validate_utf8(input)?
+        let doc = std.json.Doc.parse_bytes(input)?
+        dispatch(op, doc.root(), room)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn dispatch(op: u32, root: std.json.DocNode, room: u64) -> Option<str> {
+    if !root.is_object() { return .None }
+    if op == OP_TIMELINE_RESET { return timeline_reset(root, room) }
+    if op == OP_TIMELINE_RECORD_SPEAKER { return timeline_record_speaker(root, room) }
+    if op == OP_TIMELINE_CURRENT_SPEAKER { return timeline_current_speaker(root) }
+    if op == OP_TIMELINE_ATTRIBUTE_WORDS { return timeline_attribute_words(root) }
+    if op == OP_FORMAT_WORDS { return .Some(std.json.encode(TextReply { text: format_words(words_of(root)) })) }
+    if op == OP_REPLACE_CHANNEL_SEGMENTS { return replace_segments(root) }
+    if op == OP_BUILD_MARKDOWN { return markdown(root) }
+    if op == OP_NORMALIZE_LEGACY_ENTRIES { return legacy(root) }
+    if op == OP_GET_CATALOG { return .Some(std.json.encode(catalog())) }
+    .None
+}
+
+priv fn timeline_reset(root: std.json.DocNode, room: u64) -> Option<str> {
+    let placeholder = std.json.encode(HandleReply { handle: handle_text(0) })
+    if room < placeholder.len() { return .Some(placeholder) }
+    let handle = reset_timeline(handle_of(root) ?? 0)
+    if handle == 0 { return .None }
+    .Some(std.json.encode(HandleReply { handle: handle_text(handle) }))
+}
+
+priv fn timeline_record_speaker(root: std.json.DocNode, room: u64) -> Option<str> {
+    let .Some(handle) = handle_of(root) else { return .None }
+    let fits = room >= RECORDED.len()
+    let applied = std.hot.try_with_box_mut(handle) { (mut t: Timeline) -> () =>
+        if fits { record_event(mut t, root) }
+    }
+    if applied is .Some(_) { .Some(RECORDED.clone()) } else { .None }
+}
+
+/// Events with a wrongly typed field are ignored.
+priv fn record_event(mut t: Timeline, event: std.json.DocNode) {
+    let .Some(csrc_node) = event.get("csrcId") else { return }
+    let csrc: Option<f64> = .None
+    if !csrc_node.is_null() {
+        let .Some(id) = csrc_node.as_f64() else { return }
+        csrc = .Some(id)
+    }
+    let .Some(level) = number_at(event, "audioLevel") else { return }
+    let .Some(ts) = number_at(event, "ts") else { return }
+    t.record_speaker(csrc, level, ts)
+}
+
+priv fn timeline_current_speaker(root: std.json.DocNode) -> Option<str> {
+    let .Some(handle) = handle_of(root) else { return .None }
+    let .Some(now_ms) = number_at(root, "nowMs") else { return .None }
+    std.hot.try_with_box(handle) { (t: Timeline) -> str => std.json.encode(t.current_speaker(now_ms)) }
+}
+
+priv fn timeline_attribute_words(root: std.json.DocNode) -> Option<str> {
+    let .Some(handle) = handle_of(root) else { return .None }
+    let words = words_of(root)
+    let session_start_ms = number_at(root, "sessionStartMs")
+    std.hot.try_with_box(handle) { (t: Timeline) -> str =>
+        std.json.encode(t.attribute_words(words, session_start_ms))
+    }
+}
+
+priv fn replace_segments(root: std.json.DocNode) -> Option<str> {
+    let .Some(entries) = entries_of(root) else { return .None }
+    let .Some(segment_nodes) = root.get("segments") else { return .None }
+    let segments: Vec<Segment> = []
+    let items = segment_nodes.elems()
+    while items.next(segment_nodes) is .Some(node) {
+        let .Some(text) = string_at(node, "text") else { return .None }
+        segments.push(Segment {
+            speaker_label: string_at(node, "speakerLabel"),
+            speaker_index: index_at(node, "speakerIndex"),
+            text,
+        })
+    }
+    let .Some(session_id) = integer_of(number_at(root, "sessionId")) else { return .None }
+    let .Some(next_id) = integer_of(number_at(root, "nextId")) else { return .None }
+    let .Some(channel) = string_at(root, "channel") else { return .None }
+    let .Some(time) = string_at(root, "time") else { return .None }
+    let request = ReplaceRequest { session_id, channel, next_id, time }
+    .Some(std.json.encode(replace_channel_segments(move entries, segments, request)))
+}
+
+priv fn markdown(root: std.json.DocNode) -> Option<str> {
+    let .Some(entries) = entries_of(root) else { return .None }
+    let .Some(label) = string_at(root, "label") else { return .None }
+    .Some(std.json.encode(TextReply { text: build_markdown(label, entries) }))
+}
+
+priv fn legacy(root: std.json.DocNode) -> Option<str> {
+    let raw: Vec<LegacyEntry> = []
+    if root.get("raw") is .Some(list) && list.is_array() {
+        let items = list.elems()
+        while items.next(list) is .Some(node) {
+            raw.push(LegacyEntry {
+                id: number_at(node, "id"),
+                session_id: number_at(node, "sessionId"),
+                channel: string_at(node, "channel"),
+                time: string_at(node, "time"),
+                text: string_at(node, "text"),
+            })
+        }
+    }
+    .Some(std.json.encode(EntriesReply { entries: normalize_legacy_entries(raw) }))
+}
+
+/// Words without a string `text` are skipped.
+priv fn words_of(root: std.json.DocNode) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let .Some(list) = root.get("words") else { return words }
+    if !list.is_array() { return words }
+    let items = list.elems()
+    while items.next(list) is .Some(node) {
+        let .Some(text) = string_at(node, "text") else { continue }
+        words.push(Word {
+            text,
+            start: number_at(node, "start"),
+            end: number_at(node, "end"),
+            join: is_truthy(node, "join"),
+        })
+    }
+    words
+}
+
+priv fn entries_of(root: std.json.DocNode) -> Option<Vec<Entry>> {
+    let .Some(list) = root.get("entries") else { return .None }
+    if !list.is_array() { return .None }
+    let entries: Vec<Entry> = []
+    let items = list.elems()
+    while items.next(list) is .Some(node) {
+        let .Some(id) = integer_of(number_at(node, "id")) else { return .None }
+        let .Some(session_id) = integer_of(number_at(node, "sessionId")) else { return .None }
+        let .Some(channel) = string_at(node, "channel") else { return .None }
+        let .Some(time) = string_at(node, "time") else { return .None }
+        let .Some(text) = string_at(node, "text") else { return .None }
+        entries.push(Entry {
+            id,
+            session_id,
+            channel,
+            speaker_label: string_at(node, "speakerLabel"),
+            speaker_index: index_at(node, "speakerIndex"),
+            time,
+            text,
+        })
+    }
+    .Some(entries)
+}
+
+priv fn number_at(node: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_f64()
+}
+
+priv fn index_at(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_u64()
+}
+
+priv fn string_at(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_str()
+}
+
+priv fn is_truthy(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return false }
+    if value.as_bool() is .Some(b) { return b }
+    if value.as_f64() is .Some(x) { return x != 0.0 }
+    if value.as_str() is .Some(s) { return !s.is_empty() }
+    value.is_object() || value.is_array()
+}
+
+priv fn handle_of(root: std.json.DocNode) -> Option<u64> {
+    let .Some(text) = string_at(root, "handle") else { return .None }
+    let handle: Option<u64> = try std.num.parse_u64(text)
+    handle
+}
+
+/// Fixed width, so the reset reply length does not depend on the handle.
+priv fn handle_text(handle: u64) -> str {
+    let digits = "$handle"
+    let out = ""
+    for _ in digits.len()..HANDLE_DIGITS { out.push("0") }
+    out.push(digits)
+    out
+}
+
+// Binary ops. A `u64` result is 0 for a rejected request, else `len + 1`; a
+// reply longer than `out` is not written, and no state changes.
+//
+// Integers and floats are little-endian. text = u32 len, UTF-8 bytes.
+// segment = u8 flags, u32 speaker_index, text label, text text.
+// word = u8 flags, f64 start, f64 end, text.
+// entry = f64 id, f64 session_id, text channel, text time, segment.
+// A list is a u32 count followed by its items.
+
+@export("mt_timeline_reset")
+pub fn mt_timeline_reset(handle: u64) -> u64 { reset_timeline(handle) }
+
+@export("mt_record_speaker")
+pub fn mt_record_speaker(handle: u64, has_csrc: u32, csrc_id: f64, audio_level: f64, ts: f64) -> u32 {
+    let csrc: Option<f64> = if has_csrc == 0 { .None } else { .Some(csrc_id) }
+    let applied = std.hot.try_with_box_mut(handle) { (mut t: Timeline) -> () => t.record_speaker(csrc, audio_level, ts) }
+    if applied.is_some() { 1 } else { 0 }
+}
+
+@export("mt_current_speaker")
+pub fn mt_current_speaker(handle: u64, now_ms: f64) -> u32 {
+    std.hot.try_with_box(handle) { (t: Timeline) -> u32 => t.current_index(now_ms).to_u32() } ?? 0
+}
+
+@export("mt_format_words_bin")
+pub fn mt_format_words_bin(input: [u8], mut out: [u8]) -> u64 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(words) = read_words(mut r) else { return 0 }
+    answer(std.bytes.of_str(format_words(words)), mut out)
+}
+
+/// Replies with a segment list.
+@export("mt_attribute_words_bin")
+pub fn mt_attribute_words_bin(handle: u64, session_start_ms: f64, input: [u8], mut out: [u8]) -> u64 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(words) = read_words(mut r) else { return 0 }
+    let reply = std.hot.try_with_box(handle) { (t: Timeline) -> Vec<u8> =>
+        segment_list(t.attribute_words(words, .Some(session_start_ms)))
+    }
+    let .Some(bytes) = reply else { return 0 }
+    answer(bytes, mut out)
+}
+
+/// An unknown `handle` allocates a new transcript.
+@export("mt_transcript_reset")
+pub fn mt_transcript_reset(handle: u64, next_id: u32) -> u64 {
+    let reused = std.hot.try_with_box_mut(handle) { (mut t: Transcript) -> () => t.reset(next_id.to_i64()) }
+    if reused.is_some() { return handle }
+    let .Ok(fresh) = std.hot.try_box_new(Transcript.new(next_id.to_i64())) else { return 0 }
+    fresh
+}
+
+/// Input is an entry list, which replaces the transcript.
+@export("mt_transcript_load_bin")
+pub fn mt_transcript_load_bin(handle: u64, next_id: u32, input: [u8]) -> u32 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(entries) = read_entries(mut r) else { return 0 }
+    let applied = std.hot.try_with_box_mut(handle) { (mut t: Transcript) -> () =>
+        t.reset(next_id.to_i64())
+        for entry in entries { t.append(entry.clone()) }
+    }
+    if applied.is_some() { 1 } else { 0 }
+}
+
+/// Input is one entry.
+@export("mt_transcript_append_bin")
+pub fn mt_transcript_append_bin(handle: u64, input: [u8], mut out: [u8]) -> u64 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(entry) = read_entry(mut r) else { return 0 }
+    let applied = std.hot.try_with_box_mut(handle) { (mut t: Transcript) -> () => t.append(entry.clone()) }
+    if applied.is_none() { return 0 }
+    let empty: Vec<u8> = []
+    answer(empty, mut out)
+}
+
+/// Input is f64 session_id, text channel, text time, a segment list.
+/// Replies f64 next_id, a list of (f64 id, segment), a list of f64 deleted ids.
+@export("mt_transcript_replace_bin")
+pub fn mt_transcript_replace_bin(handle: u64, input: [u8], mut out: [u8]) -> u64 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(session_id) = integer_of(read_f64(mut r)) else { return 0 }
+    let .Some(channel) = read_text(mut r) else { return 0 }
+    let .Some(time) = read_text(mut r) else { return 0 }
+    let .Some(segments) = read_segments(mut r) else { return 0 }
+    let room = out.len()
+    let reply = std.hot.try_with_box_mut(handle) { (mut t: Transcript) -> Vec<u8> =>
+        let request = ReplaceRequest { session_id, channel: channel.clone(), next_id: t.next_id, time: time.clone() }
+        let plan = plan_channel_replacement(t.entries, segments.len(), request)
+        let bytes = replacement_reply(plan, segments, channel)
+        if bytes.len() <= room { t.apply(plan, segments, request) }
+        bytes
+    }
+    let .Some(bytes) = reply else { return 0 }
+    answer(bytes, mut out)
+}
+
+/// `label` is UTF-8; replies with the UTF-8 Markdown.
+@export("mt_transcript_markdown_bin")
+pub fn mt_transcript_markdown_bin(handle: u64, label: [u8], mut out: [u8]) -> u64 {
+    let .Some(title) = utf8_of(label) else { return 0 }
+    let reply = std.hot.try_with_box(handle) { (t: Transcript) -> str => build_markdown(title, t.entries) }
+    let .Some(markdown) = reply else { return 0 }
+    answer(std.bytes.of_str(markdown), mut out)
+}
+
+priv fn reset_timeline(handle: u64) -> u64 {
+    let reused = std.hot.try_with_box_mut(handle) { (mut t: Timeline) -> () => t.reset() }
+    if reused.is_some() { return handle }
+    let .Ok(fresh) = std.hot.try_box_new(Timeline.new()) else { return 0 }
+    fresh
+}
+
+priv fn answer(bytes: [u8], mut out: [u8]) -> u64 {
+    if bytes.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, bytes) }
+    bytes.len() + 1
+}
+
+priv fn push_f64(mut out: Vec<u8>, x: f64) { out.push_u64_le(std.f64.to_bits(x)) }
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+priv fn push_segment_record(mut out: Vec<u8>, segment: Segment) {
+    let flags: u8 = 0
+    if segment.speaker_label.is_some() { flags = flags | HAS_LABEL }
+    if segment.speaker_index.is_some() { flags = flags | HAS_INDEX }
+    out.push(flags)
+    out.push_u32_le((segment.speaker_index ?? 0).to_u32())
+    push_text(mut out, segment.speaker_label.clone() ?? "")
+    push_text(mut out, segment.text)
+}
+
+priv fn segment_list(segments: [Segment]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(segments.len().to_u32())
+    for segment in segments { push_segment_record(mut out, segment) }
+    out
+}
+
+priv fn replacement_reply(plan: ChannelPlan, segments: [Segment], channel: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_f64(mut out, plan.next_id.to_f64())
+    out.push_u32_le(plan.upsert_ids.len().to_u32())
+    for k in 0..plan.upsert_ids.len() {
+        push_f64(mut out, plan.upsert_ids[k].to_f64())
+        push_segment_record(mut out, upsert_segment(plan, segments, k, channel))
+    }
+    out.push_u32_le(plan.delete_ids.len().to_u32())
+    for id in plan.delete_ids { push_f64(mut out, id.to_f64()) }
+    out
+}
+
+priv fn read_f64(mut r: std.bytes.Reader) -> Option<f64> {
+    let .Some(bits) = r.u64_le() else { return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn utf8_of(bytes: [u8]) -> Option<str> {
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    text
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(len) = r.u32_le() else { return .None }
+    let .Some(bytes) = r.take(len.to_u64()) else { return .None }
+    utf8_of(bytes)
+}
+
+priv fn read_words(mut r: std.bytes.Reader) -> Option<Vec<Word>> {
+    let .Some(count) = r.u32_le() else { return .None }
+    let words: Vec<Word> = []
+    for _ in 0..count {
+        let .Some(flags) = r.u8() else { return .None }
+        let .Some(start) = read_f64(mut r) else { return .None }
+        let .Some(end) = read_f64(mut r) else { return .None }
+        let .Some(text) = read_text(mut r) else { return .None }
+        words.push(Word {
+            text,
+            start: if flags & HAS_START != 0 { .Some(start) } else { .None },
+            end: if flags & HAS_END != 0 { .Some(end) } else { .None },
+            join: flags & JOIN != 0,
+        })
+    }
+    .Some(words)
+}
+
+priv fn read_segment(mut r: std.bytes.Reader) -> Option<Segment> {
+    let .Some(flags) = r.u8() else { return .None }
+    let .Some(index) = r.u32_le() else { return .None }
+    let .Some(label) = read_text(mut r) else { return .None }
+    let .Some(text) = read_text(mut r) else { return .None }
+    .Some(Segment {
+        speaker_label: if flags & HAS_LABEL != 0 { .Some(label) } else { .None },
+        speaker_index: if flags & HAS_INDEX != 0 { .Some(index.to_u64()) } else { .None },
+        text,
+    })
+}
+
+priv fn read_segments(mut r: std.bytes.Reader) -> Option<Vec<Segment>> {
+    let .Some(count) = r.u32_le() else { return .None }
+    let segments: Vec<Segment> = []
+    for _ in 0..count {
+        let .Some(segment) = read_segment(mut r) else { return .None }
+        segments.push(segment)
+    }
+    .Some(segments)
+}
+
+priv fn read_entry(mut r: std.bytes.Reader) -> Option<Entry> {
+    let .Some(id) = read_f64(mut r) else { return .None }
+    let .Some(session_id) = read_f64(mut r) else { return .None }
+    let .Some(channel) = read_text(mut r) else { return .None }
+    let .Some(time) = read_text(mut r) else { return .None }
+    let .Some(segment) = read_segment(mut r) else { return .None }
+    .Some(Entry {
+        id: integer_of(.Some(id)) ?? 0,
+        session_id: integer_of(.Some(session_id)) ?? 0,
+        channel,
+        speaker_label: segment.speaker_label.clone(),
+        speaker_index: segment.speaker_index,
+        time,
+        text: segment.text.clone(),
+    })
+}
+
+priv fn read_entries(mut r: std.bytes.Reader) -> Option<Vec<Entry>> {
+    let .Some(count) = r.u32_le() else { return .None }
+    let entries: Vec<Entry> = []
+    for _ in 0..count {
+        let .Some(entry) = read_entry(mut r) else { return .None }
+        entries.push(move entry)
+    }
+    .Some(entries)
+}
